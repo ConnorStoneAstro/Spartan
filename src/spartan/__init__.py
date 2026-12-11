@@ -4,6 +4,7 @@ from .likelihood import SpartanLikelihood
 from .integration import midpoints, quad
 from .prior import Prior_specz_AB
 from .mala import mala_sampler
+from .runner import run_spartan
 from . import constants, func
 
 __all__ = (
@@ -16,4 +17,5 @@ __all__ = (
     "quad",
     "constants",
     "func",
+    "run_spartan",
 )
