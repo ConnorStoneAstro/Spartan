@@ -43,8 +43,10 @@ def generate_samples(
 
     # Generate noised values with noise
     # --------------------------------------------------------------------
-    z_noise = z_true + jax.random.normal(key, shape=(Nsim,)) * z_std
-    m_noise = m_true + jax.random.normal(key, shape=(Nsim,)) * m_std
+    key, subkey = jax.random.split(key)
+    z_noise = z_true + jax.random.normal(subkey, shape=(Nsim,)) * z_std
+    key, subkey = jax.random.split(key)
+    m_noise = m_true + jax.random.normal(subkey, shape=(Nsim,)) * m_std
 
     # Apply detection threshold
     # --------------------------------------------------------------------
@@ -349,9 +351,16 @@ def main():
     # ----------------------------------------------------------------
     print("Heatmap")
     Om, W0 = jnp.meshgrid(jnp.linspace(0.2, 0.4, 100), jnp.linspace(-1.3, -0.7, 100))
-    Z = jax.vmap(lambda om, w0: jnp.sum(importance_weights(sims, Omega_m=om, w0=w0)[0]))(
-        Om.ravel(), W0.ravel()
-    )
+
+    # Z = jax.vmap(lambda om, w0: jnp.sum(importance_weights(sims, Omega_m=om, w0=w0)[0]))(
+    #     Om.ravel(), W0.ravel()
+    # )
+    def selection_probability(om, w0):
+        weights = importance_weights(sims, Omega_m=om, w0=w0)[0]
+        weights = weights * (sims["Mstd"] / 0.1)
+        return jnp.mean(jnp.where(sims["select"], weights, 0.0))
+
+    Z = jax.vmap(selection_probability)(Om.ravel(), W0.ravel())
     Z = Z.reshape(Om.shape)
     ax_lr.contourf(
         Om,

@@ -157,8 +157,8 @@ def run_spartan(
         )  # thin by a factor of 50 for bootstrap
         logw = jax.vmap(likelihood.import_weights)(thinned_samples)
 
-        K = thinned_samples.shape[0]  # number of thinned samples
-        J = logw.shape[0]  # number of fiducial samples
+        K = likelihood.spec_z.shape[0]  # number of thinned samples
+        J = logw.shape[1]  # number of fiducial samples
 
         def boot_mean(key):
             idx = jax.random.choice(key, J, (J,))

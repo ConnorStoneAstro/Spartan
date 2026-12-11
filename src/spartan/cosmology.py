@@ -1,4 +1,5 @@
 import jax
+import jax.numpy as jnp
 from caskade import Module, Param, forward
 
 from spartan.constants import c_km
@@ -80,7 +81,7 @@ class Cosmology(Module):
                 Omega_m * (1 + z) ** 3
                 + Omega_k * (1 + z) ** 2
                 + Omega_r * (1 + z) ** 4
-                + Omega_l * (1 + z) ** (3 * (1 + w0 + wa * z / (1 + z)))
+                + Omega_l * (1 + z) ** (3 * (1 + w0 + wa)) * jnp.exp(-3 * wa * z / (1 + z))
             )
             ** 0.5
         )

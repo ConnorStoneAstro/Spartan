@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Connor Stone" }]
-dependencies = ["numpy", "scipy", "caskade", "jax", "corner", "matplotlib", "pyarrow"]
+dependencies = ["numpy", "scipy", "caskade", "jax", "corner", "matplotlib", "pyarrow", "pandas"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-cov", "pre-commit"]
