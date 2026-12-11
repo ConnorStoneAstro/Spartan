@@ -2,7 +2,7 @@ import caskade as ck
 import jax.numpy as jnp
 import jax
 
-from spartan import Cosmology
+from spartan.cosmology import Cosmology
 
 
 class SpartanLikelihood(ck.Module):

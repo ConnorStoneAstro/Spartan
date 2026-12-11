@@ -1,5 +1,5 @@
 import caskade as ck
-from spartan import Cosmology
+from spartan.cosmology import Cosmology
 
 
 class Prior_specz_AB(ck.Module):

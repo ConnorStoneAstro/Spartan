@@ -2,7 +2,8 @@ import jax
 from caskade import Module, Param, forward
 
 from spartan.constants import c_km
-from spartan import quad, func
+from spartan.integration import quad
+from spartan import func
 
 
 class Cosmology(Module):

@@ -23,15 +23,17 @@ def run_spartan(
     calibration_fits: Path,
     calibration_sim_config: Path,
     trial_fits: Path,
-    saveto: Path,
+    saveto: Path = Path("."),
+    num_samples: int = 5000,
+    bootstrap_sys_error: bool = True,
 ):
 
     # Load data
     print("Loading data...")
-    cal_lc_table = pq.read_table(calibration_lightcurves)
-    cal_fits_table = pq.read_table(calibration_fits)
+    cal_lc_table = pq.read_table(calibration_lightcurves).to_pandas()
+    cal_fits_table = pq.read_table(calibration_fits).to_pandas()
     cal_sim_config = {k: v.item() for k, v in np.load(calibration_sim_config).items()}
-    trial_fits_table = pq.read_table(trial_fits)
+    trial_fits_table = pq.read_table(trial_fits).to_pandas()
 
     # Make cosmology
     cosmo = Cosmology(H0=73.0, Omega_m=0.3, w0=-1.0, wa=0.0)
@@ -121,7 +123,6 @@ def run_spartan(
 
     # Draw samples
     print("Drawing samples...")
-    num_samples = 5000
     epsilon = 0.2
     w, V = jnp.linalg.eigh(-H)
     w = jnp.maximum(jnp.abs(w), 1e-3 * w.max())  # flip negatives, floor tiny ones
@@ -150,26 +151,26 @@ def run_spartan(
     )
 
     # Bootstrap systematic error estimate
-    thinned_samples = samples[::50, :, :].reshape(
-        -1, samples.shape[2]
-    )  # thin by a factor of 50 for bootstrap
-    logw = jax.vmap(likelihood.import_weights)(thinned_samples)
+    if bootstrap_sys_error:
+        thinned_samples = samples[::50, :, :].reshape(
+            -1, samples.shape[2]
+        )  # thin by a factor of 50 for bootstrap
+        logw = jax.vmap(likelihood.import_weights)(thinned_samples)
 
-    K = thinned_samples.shape[0]  # number of thinned samples
-    J = logw.shape[0]  # number of fiducial samples
+        K = thinned_samples.shape[0]  # number of thinned samples
+        J = logw.shape[0]  # number of fiducial samples
 
-    def boot_mean(key):
-        idx = jax.random.choice(key, J, (J,))
-        dlogP = jax.scipy.special.logsumexp(logw[:, idx], axis=1) - jax.scipy.special.logsumexp(
-            logw, axis=1
-        )
-        p = jax.nn.softmax(-K * dlogP)  # reweight posterior samples
-        return p @ thinned_samples
+        def boot_mean(key):
+            idx = jax.random.choice(key, J, (J,))
+            dlogP = jax.scipy.special.logsumexp(logw[:, idx], axis=1) - jax.scipy.special.logsumexp(
+                logw, axis=1
+            )
+            p = jax.nn.softmax(-K * dlogP)  # reweight posterior samples
+            return p @ thinned_samples
 
-    means = jax.lax.map(boot_mean, jax.random.split(key, 128), batch_size=4)
-    sys_cov = jnp.cov(means.T)
-    print("systematic uncertainty:", jnp.sqrt(jnp.diag(sys_cov)))
-    print(posterior.dynamic_params)
+        means = jax.lax.map(boot_mean, jax.random.split(key, 128), batch_size=4)
+        sys_cov = jnp.cov(means.T)
+        print("systematic uncertainty:", jnp.sqrt(jnp.diag(sys_cov)))
 
     # Plot posterior
     figure = corner(

@@ -10,13 +10,13 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Connor Stone" }]
-dependencies = ["numpy", "scipy", "pyyaml", "h5py", "caskade", "jax", "corner"]
+dependencies = ["numpy", "scipy", "caskade", "jax", "corner", "matplotlib", "pyarrow"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov", "pre-commit", "matplotlib"]
+dev = ["pytest", "pytest-cov", "pre-commit"]
 
 [tool.hatch.version]
-path = "src/spartan/__init__.py"
+path = "src/spartan/__version__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spartan"]
