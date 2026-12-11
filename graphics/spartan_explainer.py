@@ -5,6 +5,13 @@ import jax.numpy as jnp
 import cosmographi as cg
 import numpy as np
 
+COL = {
+    "selected": "tab:green",
+    "not_selected": "tab:red",
+    "fiducial": "tab:orange",
+    "proposal": "tab:blue",
+}
+
 
 def generate_samples(
     Nsim, Mmean, Mstd, m_threshold, m_std, z_std, z_max, Omega_m, w0, wa=0.0, key=None
@@ -116,25 +123,29 @@ def main():
     # ----------------------------------------------------------------
     print("sims")
     sims = generate_samples(
-        Nsim=2000,
+        Nsim=10000,
         Mmean=-19.3,
-        Mstd=0.3,
+        Mstd=0.5,
         m_threshold=-4,
         m_std=0.1,
-        z_std=0.05,
-        z_max=2.0,
+        z_std=0.001,
+        z_max=3.0,
         Omega_m=0.3,
         w0=-1.0,
         wa=0.0,
         key=jax.random.PRNGKey(42),
     )
+    show_frac = 0.1
+    show = np.random.rand(sims["z_true"].shape[0]) < show_frac
     xlims = (jnp.min(sims["z_true"]), jnp.max(sims["z_true"]))
     ylims = (jnp.min(sims["m_true"]), jnp.max(sims["m_true"]))
-    ax_ul.scatter(sims["z_true"], sims["m_true"], s=5, c="k", linewidth=0, label="simulated SNe")
+    ax_ul.scatter(
+        sims["z_true"][show], sims["m_true"][show], s=5, c="k", linewidth=0, label="simulated SNe"
+    )
     ax_ul.plot(
         jnp.sort(sims["z_true"]),
         sims["Mmean"] + sims["mu_true"][jnp.argsort(sims["z_true"])],
-        c="tab:orange",
+        c=COL["fiducial"],
         linestyle="--",
         lw=2,
         label="fiducial model",
@@ -154,9 +165,13 @@ def main():
     sim_points = []
     connect_ax = []
     connect_ax.append(ax_ur_00)
-    sim_points.append((sims["z_true"][~sims["select"]][0], sims["m_true"][~sims["select"]][0]))
+    sim_points.append(
+        (sims["z_true"][~sims["select"] & show][0], sims["m_true"][~sims["select"] & show][0])
+    )
     connect_ax.append(ax_ur_10)
-    sim_points.append((sims["z_true"][sims["select"]][0], sims["m_true"][sims["select"]][0]))
+    sim_points.append(
+        (sims["z_true"][sims["select"] & show][0], sims["m_true"][sims["select"] & show][0])
+    )
     for sim, ax_lc in zip(sim_points, connect_ax):
         connector = ConnectionPatch(
             xyA=sim,
@@ -196,7 +211,7 @@ def main():
             scale * np.exp(-0.5 * x**2 / 0.5**2) + np.random.normal(scale=0.2, size=len(x)),
             yerr=0.2,
             fmt="o",
-            c="tab:green" if scale > 1 else "tab:red",
+            c=COL["selected"] if scale > 1 else COL["not_selected"],
             label="light curve",
         )
         subax.axhline(1.0, linestyle="--", c="grey", label="Detection threshold")
@@ -213,25 +228,25 @@ def main():
     # ----------------------------------------------------------------
     print("Selected and not selected sims")
     ax_ur.scatter(
-        sims["z_true"][~sims["select"]],
-        sims["m_true"][~sims["select"]],
+        sims["z_true"][~sims["select"] & show],
+        sims["m_true"][~sims["select"] & show],
         s=5,
-        c="tab:red",
+        c=COL["not_selected"],
         linewidth=0,
         label="Not selected",
     )
     ax_ur.scatter(
-        sims["z_true"][sims["select"]],
-        sims["m_true"][sims["select"]],
+        sims["z_true"][sims["select"] & show],
+        sims["m_true"][sims["select"] & show],
         s=5,
-        c="tab:green",
+        c=COL["selected"],
         linewidth=0,
         label="Selected",
     )
     ax_ur.plot(
         jnp.sort(sims["z_true"]),
         sims["Mmean"] + sims["mu_true"][jnp.argsort(sims["z_true"])],
-        c="tab:orange",
+        c=COL["fiducial"],
         linestyle="--",
         lw=2,
     )
@@ -270,14 +285,14 @@ def main():
     ax_ll.plot(
         M_scan,
         fid_gaussian,  # / jnp.max(fid_gaussian),
-        c="tab:orange",
+        c=COL["fiducial"],
         lw=2,
         label="Fiducial $M$ dist",
     )
     ax_ll.plot(
         M_scan,
         new_gaussian,  # / jnp.max(new_gaussian),
-        c="tab:blue",
+        c=COL["proposal"],
         lw=2,
         label="Proposal $M$ dist",
     )
@@ -301,27 +316,27 @@ def main():
     # ----------------------------------------------------------------
     print("importance weights")
     weights, mu_new = importance_weights(sims, Omega_m=Om_ref, w0=w0_ref, wa=0.0)
-    weights = weights[sims["select"]]
+    weights = weights[sims["select"] & show]
     weights = weights / jnp.max(weights)  # Normalize weights for plotting
     ax_lm.scatter(
-        sims["z_true"][sims["select"]],
-        sims["m_true"][sims["select"]],
+        sims["z_true"][sims["select"] & show],
+        sims["m_true"][sims["select"] & show],
         s=5,
         alpha=(weights + 0.2) / 1.2,
-        c="tab:green",
+        c=COL["selected"],
         linewidth=0,
     )
     ax_lm.plot(
         jnp.sort(sims["z_true"]),
         sims["Mmean"] + sims["mu_true"][jnp.argsort(sims["z_true"])],
-        c="tab:orange",
+        c=COL["fiducial"],
         linestyle="--",
         lw=2,
     )
     ax_lm.plot(
         jnp.sort(sims["z_true"]),
         sims["Mmean"] + mu_new[jnp.argsort(sims["z_true"])],
-        c="tab:blue",
+        c=COL["proposal"],
         lw=2,
     )
     ax_lm.set_xlim(xlims)
@@ -329,6 +344,7 @@ def main():
     ax_lm.set_xlabel("True redshift ($z_\\mathrm{true}$)")
     ax_lm.set_ylabel("True apparent magnitude ($m_\\mathrm{true}$)")
     ax_lm.set_title("Importance Weights: $\\frac{P(D_i|\\Omega)}{P(D_i|\\Omega^*)}$")
+
     # Lower right figure
     # ----------------------------------------------------------------
     print("Heatmap")
@@ -337,9 +353,15 @@ def main():
         Om.ravel(), W0.ravel()
     )
     Z = Z.reshape(Om.shape)
-    ax_lr.contourf(Om, W0, Z, levels=25, cmap="Greys")
-    ax_lr.scatter(0.3, -1.0, c="tab:orange", marker="*", s=125)
-    ax_lr.scatter(Om_ref, w0_ref, c="tab:blue", marker="o", s=100, zorder=21)
+    ax_lr.contourf(
+        Om,
+        W0,
+        Z,
+        levels=25,
+        cmap="Greys_r",  # vmin=jnp.quantile(Z, 0.05), vmax=jnp.quantile(Z, 0.9)
+    )
+    ax_lr.scatter(0.3, -1.0, c=COL["fiducial"], marker="*", s=125)
+    ax_lr.scatter(Om_ref, w0_ref, c=COL["proposal"], marker="o", s=100, zorder=21)
 
     # Connect the lower-middle panel to the corresponding blue point in parameter space.
     blue_point = (Om_ref, w0_ref)

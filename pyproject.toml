@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spartan"
+dynamic = ["version"]
+description = "Supernova selection function modelling for Bayesian analyses"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Connor Stone" }]
+dependencies = ["numpy", "scipy", "pyyaml", "h5py", "caskade", "jax"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-cov", "pre-commit", "matplotlib"]
+
+[tool.hatch.version]
+path = "src/spartan/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spartan"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = "h5py.*" # h5py has no type stubs
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
