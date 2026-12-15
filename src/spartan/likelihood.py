@@ -29,7 +29,7 @@ class SpartanLikelihood(ck.Module):
         self.salt_fit = salt_fit
         self.salt_cov = salt_cov
         self.pop_mean = jnp.array([0.0, 0.0])  # fiducial mean of (x1, c)
-        self.pop_cov = jnp.array([[1.0, 0.0], [0.0, 0.1]])  # fiducial covariance of (x1, c)
+        self.pop_cov = jnp.array([[1.0, 0.0], [0.0, 0.1**2]])  # fiducial covariance of (x1, c)
 
         # Define parameters
         self.alpha = ck.Param("alpha", 0.17, shape=())

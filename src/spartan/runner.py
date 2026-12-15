@@ -4,18 +4,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pyarrow.parquet as pq
-from corner import corner
-import matplotlib.pyplot as plt
 
 from spartan import SpartanLikelihood, Prior_specz_AB, mala_sampler, Cosmology
-
-COL = {
-    "selected": "tab:green",
-    "not_selected": "tab:red",
-    "calibration": "tab:orange",
-    "trial": "tab:purple",
-    "proposal": "tab:blue",
-}
 
 
 def run_spartan(
@@ -23,10 +13,48 @@ def run_spartan(
     calibration_fits: Path,
     calibration_sim_config: Path,
     trial_fits: Path,
-    saveto: Path = Path("."),
     num_samples: int = 5000,
     bootstrap_sys_error: bool = True,
 ):
+    """
+    Fit cosmology and standardisation parameters to the trial supernovae, using
+    the calibration simulation to account for selection.
+
+    Parameters
+    ----------
+    calibration_lightcurves : Path
+        Parquet table of every simulated supernova in the calibration run, with
+        its true parameters.
+    calibration_fits : Path
+        Parquet table of the calibration supernovae that passed selection,
+        indexed by their ``id`` in ``calibration_lightcurves``.
+    calibration_sim_config : Path
+        ``.npz`` file of the settings the calibration simulation was run with.
+    trial_fits : Path
+        Parquet table of SALT fits for the selected supernovae to be analysed.
+    num_samples : int
+        Number of MALA steps per chain.
+    bootstrap_sys_error : bool
+        Whether to bootstrap the calibration sample to estimate the uncertainty
+        from its finite size.
+
+    Returns
+    -------
+    dict
+        ``param_names``: names of the D sampled parameters, in column order.
+        ``initial_params``: (D,) starting point of the chains.
+        ``samples``: (num_samples, num_chains, D) posterior samples.
+        ``logps``: (num_samples, num_chains) log posterior of each sample.
+        ``accepts``: (num_samples, num_chains) whether each step was accepted.
+        ``ess_at_map``: effective number of calibration supernovae at the
+        highest posterior sample.
+        ``sys_cov``: (D, D) covariance of the posterior mean under bootstrap of
+        the calibration sample, or None if ``bootstrap_sys_error`` is False.
+        ``posterior``: the caskade module that was sampled.
+        ``calibration``: the calibration table, with a boolean ``selected`` column.
+        ``trial``: the trial fits table.
+        ``sim_config``: the calibration simulation settings.
+    """
 
     # Load data
     print("Loading data...")
@@ -145,12 +173,13 @@ def run_spartan(
     print("logps shape:", logps.shape)
 
     # Effective sample size
-    print(
-        "ESS at MAP: ",
-        likelihood.ESS(samples.reshape(-1, samples.shape[2])[jnp.argmax(logps.reshape(-1))]),
+    ess_at_map = likelihood.ESS(
+        samples.reshape(-1, samples.shape[2])[jnp.argmax(logps.reshape(-1))]
     )
+    print("ESS at MAP: ", ess_at_map)
 
     # Bootstrap systematic error estimate
+    sys_cov = None
     if bootstrap_sys_error:
         thinned_samples = samples[::50, :, :].reshape(
             -1, samples.shape[2]
@@ -172,11 +201,17 @@ def run_spartan(
         sys_cov = jnp.cov(means.T)
         print("systematic uncertainty:", jnp.sqrt(jnp.diag(sys_cov)))
 
-    # Plot posterior
-    figure = corner(
-        np.array(samples.reshape(-1, samples.shape[2])),
-        labels=[param.name for param in posterior.dynamic_params],
-        truths=np.array(params),
-    )
-    plt.savefig(saveto / "corner_plot.png", dpi=300)
-    plt.show()
+    cal_lc_table["selected"] = cal_lc_table["id"].isin(cal_fits_table.index)
+    return {
+        "param_names": [param.name for param in posterior.dynamic_params],
+        "initial_params": params,
+        "samples": samples,
+        "logps": logps,
+        "accepts": accepts,
+        "ess_at_map": ess_at_map,
+        "sys_cov": sys_cov,
+        "posterior": posterior,
+        "calibration": cal_lc_table,
+        "trial": trial_fits_table,
+        "sim_config": cal_sim_config,
+    }

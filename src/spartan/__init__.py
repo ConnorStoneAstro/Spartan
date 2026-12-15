@@ -5,7 +5,7 @@ from .integration import midpoints, quad
 from .prior import Prior_specz_AB
 from .mala import mala_sampler
 from .runner import run_spartan
-from . import constants, func
+from . import constants, diagnostics, func
 
 __all__ = (
     "__version__",
@@ -16,6 +16,7 @@ __all__ = (
     "midpoints",
     "quad",
     "constants",
+    "diagnostics",
     "func",
     "run_spartan",
 )

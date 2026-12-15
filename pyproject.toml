@@ -13,7 +13,7 @@ authors = [{ name = "Connor Stone" }]
 dependencies = ["numpy", "scipy", "caskade", "jax", "corner", "matplotlib", "pyarrow", "pandas"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov", "pre-commit"]
+dev = ["pytest", "pytest-cov", "pre-commit", "astropy"]
 
 [tool.hatch.version]
 path = "src/spartan/__version__.py"

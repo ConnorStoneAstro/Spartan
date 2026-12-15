@@ -1,2 +1,213 @@
 # Spartan
-Spartan handles selection function effects in Hierarchical Bayesian Inference for supernova cosmology, without much fluff.
+
+Spartan handles selection function effects in Hierarchical Bayesian Inference 
+for supernova cosmology, without much fluff.
+
+## What Spartan does
+
+A supernova survey preferentially keeps bright supernovae, so the sample that
+passes selection is not a fair draw from the population. Fitting cosmology to
+that sample as if it were complete biases the result.
+
+Spartan corrects for this inside the likelihood. For $N$ selected supernovae
+with data $D_i$ and model parameters $\Omega$ (cosmology and standardisation),
+the posterior is
+
+$$
+P(\Omega \mid \lbrace D_i\rbrace, \mathbb{S}) \propto P(\Omega) \prod_{i=1}^{N} \frac{P(D_i \mid \Omega)}{P(\mathbb{S} \mid \Omega)} ,
+$$
+
+where $P(\mathbb{S} \mid \Omega)$ is the probability that a supernova drawn from
+the universe described by $\Omega$ passes selection. It is also essentially the
+integral of the likelihood, making it a normalization constant. Spartan
+estimates that probability from **one** calibration simulation, re-weighted for
+each $\Omega$, so the survey never has to be re-simulated during sampling.
+
+![Spartan explainer figure](graphics/spartan_explainer.png)
+
+*Toy illustration, made by `graphics/spartan_explainer.py`. Top row: supernovae
+are simulated at fiducial parameters $\Omega^*$ and each one either passes
+selection or does not. Bottom row: the selected supernovae are re-weighted to a
+different $\Omega$, and the sum of those weights gives
+$P(\mathbb{S} \mid \Omega)$ across parameter space.*
+
+The steps are:
+
+1. **Calibration simulation.** Simulate supernovae once at fiducial parameters
+   $\Omega^*$, with a deliberately broad absolute magnitude distribution, and 
+   pass them through the full selection: light curves, SALT fits and cuts. Keep 
+   the true parameters of the supernovae that were selected.
+2. **Selection probability.** For any $\Omega$, each selected calibration
+   supernova $j$ gets an importance weight
+
+   $$
+   w_j(\Omega) = \frac{\mathcal{N}\left(m_j \mid \mu(z_j; \Omega) + M_0 - \alpha x_{1,j} + \beta c_j,\ \sigma_\mathrm{int}\right)}{\mathcal{N}\left(M_j \mid M_0,\ \sigma_\mathrm{proposal}\right)} ,
+   $$
+
+   the probability of its true apparent magnitude $m_j$ under $\Omega$ over
+   the probability with which its absolute magnitude $M_j$ was proposed. The
+   mean weight is $P(\mathbb{S} \mid \Omega)$ up to a constant.
+3. **Supernova likelihood.** Each trial supernova has a SALT fit
+   $(m_B, x_1, c)$ with a $3 \times 3$ covariance and a spectroscopic
+   redshift. The model is the Tripp relation
+   $m_B = \mu(z; \Omega) + M_0 - \alpha x_1 + \beta c$ with intrinsic scatter
+   $\sigma_\mathrm{int}$ and a Gaussian population for the true $(x_1, c)$,
+   which is marginalised analytically, so $P(D_i \mid \Omega)$ is a
+   three-dimensional Gaussian.
+4. **Sampling.** The posterior is sampled with the Metropolis-adjusted Langevin 
+   algorithm (MALA), preconditioned by the Hessian at the starting point. 
+   Everything is written in JAX.
+5. **Calibration sample size.** The weights only work while enough calibration
+   supernovae carry weight. Spartan reports their effective sample size at the
+   best sample, and bootstraps the calibration supernovae to estimate how much
+   the posterior mean moves because the calibration simulation is finite.
+
+### What is sampled and what is fixed
+
+`run_spartan` currently samples five parameters with Gaussian priors:
+
+| Parameter | Meaning | Prior mean | Prior width |
+|---|---|---|---|
+| `Omega_m` | matter density | 0.3 | 0.1 |
+| `w0` | dark energy equation of state today | -1 | 0.3 |
+| `wa` | evolution of the equation of state, $w(z) = w_0 + w_a z / (1 + z)$ | 0 | 0.1 |
+| `alpha` | stretch coefficient of the Tripp relation | 0.17 | 1 |
+| `beta` | colour coefficient of the Tripp relation | 3.12 | 1 |
+
+*Sampled parameters. Prior mean and prior width are the mean and standard
+deviation of the Gaussian prior, in the units of the parameter (all are
+dimensionless).*
+
+Held fixed: a flat universe with $H_0 = 73$ km/s/Mpc, $M_0$ from the
+calibration simulation settings, $\sigma_\mathrm{int} = 0.1$ mag and the
+$(x_1, c)$ population. These and the priors are set in
+`src/spartan/runner.py`, `src/spartan/prior.py` and
+`src/spartan/likelihood.py`.
+
+## Install
+
+Spartan is not on PyPI (the name `spartan` there is a different package), so
+install it from this repository:
+
+```bash
+git clone https://github.com/ConnorStoneAstro/Spartan.git
+```
+
+```bash
+cd Spartan
+```
+
+```bash
+pip install -e .
+```
+
+Spartan needs Python 3.11 or newer. It is built on
+[caskade](https://github.com/ConnorStoneAstro/caskade), which must be told to
+use JAX. If PyTorch is installed caskade picks it by default and Spartan fails
+with a `TypeError`, so set this before running:
+
+```bash
+export CASKADE_BACKEND=jax
+```
+
+## Inputs
+
+A run needs four files: three from the calibration simulation and one for the
+supernovae being analysed (the trial sample).
+
+| Argument | File | What it holds | Columns or keys used |
+|---|---|---|---|
+| `calibration_lightcurves` | parquet | every simulated calibration supernova, selected or not, with its true parameters | `id`, `z`, `true_mu`, `true_M_abs`, `true_x1`, `true_c` |
+| `calibration_fits` | parquet | the calibration supernovae that passed selection | the table index, which must hold the `id` of each selected supernova |
+| `calibration_sim_config` | npz | settings of the calibration simulation, one scalar per key | `M0`, `M_abs_scatter`, `alpha`, `beta` |
+| `trial_fits` | parquet | SALT fits of the selected supernovae to analyse | `redshift`, `fit_mB`, `fit_x0`, `fit_x1`, `fit_c`, `cov_x0_x0`, `cov_x0_x1`, `cov_x0_c`, `cov_x1_x1`, `cov_x1_c`, `cov_c_c` |
+
+*Input files of `run_spartan`. Argument is the name of the function argument;
+File is the file format; the last column lists the only columns (parquet) or
+keys (npz) that Spartan reads, so other columns may be present. `true_mu` is
+the true distance modulus and `true_M_abs` the true absolute magnitude, both in
+mag; `M_abs_scatter` is the standard deviation of the proposal absolute
+magnitude distribution in mag; the `cov_*` columns are the SALT fit covariance
+in $(x_0, x_1, c)$, which Spartan converts to $(m_B, x_1, c)$.*
+
+## Running
+
+```python
+from pathlib import Path
+
+import spartan
+
+BASE = Path("/path/to/dr1_snia_with_cov")
+result = spartan.run_spartan(
+    BASE / "lightcurves_salt3-nir_n50000_seed42_fiducial.parquet",
+    BASE / "selected_fits_salt3-nir_n50000_seed42_fiducial.parquet",
+    BASE / "sim_config_salt3-nir_n50000_seed42_fiducial.npz",
+    BASE / "selected_fits_salt3-nir_n50000_seed42_real.parquet",
+)
+```
+
+With these files (50,000 simulated calibration supernovae, about 3,000 trial
+supernovae) the default 5,000 steps take about three minutes on a laptop CPU.
+Progress, the acceptance rate, the effective sample size and the bootstrap
+uncertainty are printed along the way. `num_samples` sets the number of steps
+per chain and `bootstrap_sys_error=False` skips the bootstrap.
+
+`run_spartan` returns a dictionary:
+
+| Key | Contents |
+|---|---|
+| `param_names` | names of the sampled parameters, in the order of the last axis of `samples` |
+| `initial_params` | starting point of the chains, shape `(D,)` |
+| `samples` | posterior samples, shape `(num_samples, num_chains, D)` |
+| `logps` | log posterior of each sample, shape `(num_samples, num_chains)` |
+| `accepts` | whether each step was accepted, shape `(num_samples, num_chains)` |
+| `ess_at_map` | effective number of calibration supernovae at the highest-posterior sample |
+| `sys_cov` | `(D, D)` covariance of the posterior mean over bootstraps of the calibration sample, or `None` if the bootstrap was skipped |
+| `posterior` | the caskade module that was sampled; `posterior.likelihood` and `posterior.prior` are its parts |
+| `calibration` | the calibration table as a pandas DataFrame, with a boolean `selected` column added |
+| `trial` | the trial fits table as a pandas DataFrame |
+| `sim_config` | the calibration simulation settings as a dictionary |
+
+*Contents of the dictionary returned by `run_spartan`. `D` is the number of
+sampled parameters (five) and `num_chains` is four. No burn-in is removed from
+`samples`.*
+
+## Diagnostic plots
+
+`spartan.diagnostics` has plots that take the result dictionary and return a
+matplotlib figure:
+
+```python
+import matplotlib.pyplot as plt
+
+spartan.diagnostics.chains_plot(result)
+spartan.diagnostics.corner_plot(result).savefig("corner_plot.png", dpi=300)
+spartan.diagnostics.hubble_diagram(result)
+plt.show()
+```
+
+- `chains_plot`: the trace of every sampled parameter and of the log posterior,
+  one line per chain, with the acceptance rate. Use it to check that the chains
+  agree with each other and to choose how many early steps to discard.
+- `corner_plot`: the posterior of the sampled parameters, with the starting
+  point of the chains marked. The calibration systematic `sys_cov` is drawn in
+  orange in the bottom left of each panel: a bar spanning ±1σ on the diagonal
+  and the 1σ ellipse of each pair of parameters off it. Pass
+  `show_sys_cov=False` to leave it out.
+- `hubble_diagram`: the calibration supernovae that were and were not selected,
+  and the trial supernovae, against redshift, with the mean residual from the
+  calibration cosmology in redshift bins. It shows where selection sets in, and
+  whether the selected calibration supernovae cover the trial sample.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+```
+
+```bash
+python -m pytest
+```
+
+The tests set the JAX backend themselves. They run on every pull request and on
+pushes to `main`.
