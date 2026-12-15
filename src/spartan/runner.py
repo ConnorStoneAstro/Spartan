@@ -14,6 +14,8 @@ def run_spartan(
     calibration_sim_config: Path,
     trial_fits: Path,
     num_samples: int = 5000,
+    num_chains: int = 4,
+    thinning: int = 50,
     bootstrap_sys_error: bool = True,
 ):
     """
@@ -34,6 +36,10 @@ def run_spartan(
         Parquet table of SALT fits for the selected supernovae to be analysed.
     num_samples : int
         Number of MALA steps per chain.
+    num_chains : int
+        Number of MALA chains to run in parallel.
+    thinning : int
+        Thinning factor for the MALA chains.
     bootstrap_sys_error : bool
         Whether to bootstrap the calibration sample to estimate the uncertainty
         from its finite size.
@@ -160,7 +166,7 @@ def run_spartan(
     key = jax.random.key(0)
     samples, logps, accepts = mala_sampler(
         key,
-        initial_state=jnp.repeat(params[None, :], 4, axis=0),
+        initial_state=jnp.repeat(params[None, :], num_chains, axis=0),
         log_prob=posterior.log_posterior,
         num_samples=num_samples,
         epsilon=epsilon,
@@ -181,7 +187,7 @@ def run_spartan(
     # Bootstrap systematic error estimate
     sys_cov = None
     if bootstrap_sys_error:
-        thinned_samples = samples[::50, :, :].reshape(
+        thinned_samples = samples[::thinning, :, :].reshape(
             -1, samples.shape[2]
         )  # thin by a factor of 50 for bootstrap
         logw = jax.vmap(likelihood.import_weights)(thinned_samples)
