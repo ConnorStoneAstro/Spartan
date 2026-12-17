@@ -112,23 +112,31 @@ export CASKADE_BACKEND=jax
 
 ## Inputs
 
-A run needs four files: three from the calibration simulation and one for the
-supernovae being analysed (the trial sample).
+Spartan reads the output of two
+[spartan-lcl-simulations](https://github.com/mcclearyj/spartan-lcl-simulations)
+runs: the calibration run, and the run holding the supernovae being analysed
+(the trial sample). It needs three files from the first and one from the second.
 
-| Argument | File | What it holds | Columns or keys used |
+| Argument | File in the run directory | What it holds | Columns or keys used |
 |---|---|---|---|
-| `calibration_lightcurves` | parquet | every simulated calibration supernova, selected or not, with its true parameters | `id`, `z`, `true_mu`, `true_M_abs`, `true_x1`, `true_c` |
-| `calibration_fits` | parquet | the calibration supernovae that passed selection | the table index, which must hold the `id` of each selected supernova |
-| `calibration_sim_config` | npz | settings of the calibration simulation, one scalar per key | `M0`, `M_abs_scatter`, `alpha`, `beta` |
-| `trial_fits` | parquet | SALT fits of the selected supernovae to analyse | `redshift`, `fit_mB`, `fit_x0`, `fit_x1`, `fit_c`, `cov_x0_x0`, `cov_x0_x1`, `cov_x0_c`, `cov_x1_x1`, `cov_x1_c`, `cov_c_c` |
+| `calibration_lightcurves` | `simulated_lightcurves.parquet` | every simulated calibration supernova, selected or not, with its true parameters | `id`, `redshift`, `true_mu`, `true_M_abs`, `true_x1`, `true_c` |
+| `calibration_fits` | `selected_lc_fits.parquet` | the calibration supernovae that passed selection | `id` |
+| `calibration_sim_config` | `run_plan.yaml` or `run_summary.yaml` | the config the calibration simulation was run with | `M0`, `M_abs_scatter`, `alpha`, `beta`, under `config` → `population` |
+| `trial_fits` | `selected_lc_fits.parquet` of the trial run | SALT fits of the selected supernovae to analyse | `redshift`, `fit_mB`, `fit_x0`, `fit_x1`, `fit_c`, `cov_x0_x0`, `cov_x0_x1`, `cov_x0_c`, `cov_x1_x1`, `cov_x1_c`, `cov_c_c` |
 
 *Input files of `run_spartan`. Argument is the name of the function argument;
-File is the file format; the last column lists the only columns (parquet) or
-keys (npz) that Spartan reads, so other columns may be present. `true_mu` is
-the true distance modulus and `true_M_abs` the true absolute magnitude, both in
-mag; `M_abs_scatter` is the standard deviation of the proposal absolute
-magnitude distribution in mag; the `cov_*` columns are the SALT fit covariance
-in $(x_0, x_1, c)$, which Spartan converts to $(m_B, x_1, c)$.*
+File is the name the simulation gives the file inside a run's output directory;
+the last column lists the only columns (parquet) or keys (YAML) that Spartan
+reads, so others may be present. `id` identifies a supernova within a run and
+links the calibration fits to their true parameters. `true_mu` is the true
+distance modulus and `true_M_abs` the true absolute magnitude, both in mag;
+`M_abs_scatter` is the standard deviation of the proposal absolute magnitude
+distribution in mag; the `cov_*` columns are the SALT fit covariance in
+$(x_0, x_1, c)$, which Spartan converts to $(m_B, x_1, c)$.*
+
+Files written by the earlier notebook version of the simulation
+(`lightcurves_*.parquet`, `selected_fits_*.parquet`, `sim_config_*.npz`) are no
+longer read.
 
 ## Running
 
@@ -137,17 +145,18 @@ from pathlib import Path
 
 import spartan
 
-BASE = Path("/path/to/dr1_snia_with_cov")
+CALIBRATION = Path("/path/to/sims/calibration_run")
+TRIAL = Path("/path/to/sims/trial_run")
 result = spartan.run_spartan(
-    BASE / "lightcurves_salt3-nir_n50000_seed42_fiducial.parquet",
-    BASE / "selected_fits_salt3-nir_n50000_seed42_fiducial.parquet",
-    BASE / "sim_config_salt3-nir_n50000_seed42_fiducial.npz",
-    BASE / "selected_fits_salt3-nir_n50000_seed42_real.parquet",
+    CALIBRATION / "simulated_lightcurves.parquet",
+    CALIBRATION / "selected_lc_fits.parquet",
+    CALIBRATION / "run_plan.yaml",
+    TRIAL / "selected_lc_fits.parquet",
 )
 ```
 
-With these files (50,000 simulated calibration supernovae, about 3,000 trial
-supernovae) the default 5,000 steps take about three minutes on a laptop CPU.
+With 50,000 simulated calibration supernovae and about 3,000 trial
+supernovae the default 5,000 steps take about three minutes on a laptop CPU.
 Progress, the acceptance rate, the effective sample size and the bootstrap
 uncertainty are printed along the way. `num_samples` sets the number of steps
 per chain and `bootstrap_sys_error=False` skips the bootstrap.
@@ -166,7 +175,7 @@ per chain and `bootstrap_sys_error=False` skips the bootstrap.
 | `posterior` | the caskade module that was sampled; `posterior.likelihood` and `posterior.prior` are its parts |
 | `calibration` | the calibration table as a pandas DataFrame, with a boolean `selected` column added |
 | `trial` | the trial fits table as a pandas DataFrame |
-| `sim_config` | the calibration simulation settings as a dictionary |
+| `sim_config` | the config of the calibration simulation as a nested dictionary, one entry per section (`sim_config["population"]["M0"]`) |
 
 *Contents of the dictionary returned by `run_spartan`. `D` is the number of
 sampled parameters (five) and `num_chains` is four. No burn-in is removed from

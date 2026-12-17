@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pyarrow.parquet as pq
+import yaml
 
 from spartan import SpartanLikelihood, Prior_specz_AB, mala_sampler, Cosmology
 
@@ -22,18 +23,23 @@ def run_spartan(
     Fit cosmology and standardisation parameters to the trial supernovae, using
     the calibration simulation to account for selection.
 
+    The inputs are the files of two ``spartan-lcl-simulations`` runs: the
+    calibration run and the run to be analysed.
+
     Parameters
     ----------
     calibration_lightcurves : Path
         Parquet table of every simulated supernova in the calibration run, with
-        its true parameters.
+        its true parameters (``simulated_lightcurves.parquet``).
     calibration_fits : Path
-        Parquet table of the calibration supernovae that passed selection,
-        indexed by their ``id`` in ``calibration_lightcurves``.
+        Parquet table of the calibration supernovae that passed selection, with
+        their ``id`` in ``calibration_lightcurves`` (``selected_lc_fits.parquet``).
     calibration_sim_config : Path
-        ``.npz`` file of the settings the calibration simulation was run with.
+        YAML file holding the config the calibration simulation was run with
+        (``run_plan.yaml`` or ``run_summary.yaml``).
     trial_fits : Path
-        Parquet table of SALT fits for the selected supernovae to be analysed.
+        Parquet table of SALT fits for the selected supernovae to be analysed
+        (``selected_lc_fits.parquet`` of the trial run).
     num_samples : int
         Number of MALA steps per chain.
     num_chains : int
@@ -59,14 +65,16 @@ def run_spartan(
         ``posterior``: the caskade module that was sampled.
         ``calibration``: the calibration table, with a boolean ``selected`` column.
         ``trial``: the trial fits table.
-        ``sim_config``: the calibration simulation settings.
+        ``sim_config``: the config of the calibration simulation, by section.
     """
 
     # Load data
     print("Loading data...")
     cal_lc_table = pq.read_table(calibration_lightcurves).to_pandas()
     cal_fits_table = pq.read_table(calibration_fits).to_pandas()
-    cal_sim_config = {k: v.item() for k, v in np.load(calibration_sim_config).items()}
+    with open(calibration_sim_config) as f:
+        cal_sim_config = yaml.safe_load(f)["config"]
+    population = cal_sim_config["population"]
     trial_fits_table = pq.read_table(trial_fits).to_pandas()
 
     # Make cosmology
@@ -77,7 +85,7 @@ def run_spartan(
 
     # Build likelihood
     print("Building likelihood...")
-    cal_selected_truth = cal_lc_table.set_index("id").loc[cal_fits_table.index]
+    cal_selected_truth = cal_lc_table.set_index("id").loc[cal_fits_table["id"]]
     cov = jnp.array(
         trial_fits_table[
             [
@@ -113,16 +121,16 @@ def run_spartan(
         spec_z=jnp.array(trial_fits_table["redshift"].to_numpy()),
         salt_fit=jnp.array(trial_fits_table[["fit_mB", "fit_x1", "fit_c"]].to_numpy()),
         salt_cov=cov,
-        M0=cal_sim_config["M0"],
+        M0=population["M0"],
         model_M_std=0.1,
-        fiducial_M_scat=cal_sim_config["M_abs_scatter"],
+        fiducial_M_scat=population["M_abs_scatter"],
         fiducial_M_abs=jnp.array(cal_selected_truth["true_M_abs"].to_numpy()),
-        fiducial_z=jnp.array(cal_selected_truth["z"].to_numpy()),
+        fiducial_z=jnp.array(cal_selected_truth["redshift"].to_numpy()),
         fiducial_mu=jnp.array(cal_selected_truth["true_mu"].to_numpy()),
         fiducial_x1=jnp.array(cal_selected_truth["true_x1"].to_numpy()),
         fiducial_c=jnp.array(cal_selected_truth["true_c"].to_numpy()),
-        fiducial_alpha=cal_sim_config["alpha"],
-        fiducial_beta=cal_sim_config["beta"],
+        fiducial_alpha=population["alpha"],
+        fiducial_beta=population["beta"],
     )
     likelihood.alpha.to_dynamic()
     likelihood.beta.to_dynamic()
@@ -207,7 +215,7 @@ def run_spartan(
         sys_cov = jnp.cov(means.T)
         print("systematic uncertainty:", jnp.sqrt(jnp.diag(sys_cov)))
 
-    cal_lc_table["selected"] = cal_lc_table["id"].isin(cal_fits_table.index)
+    cal_lc_table["selected"] = cal_lc_table["id"].isin(cal_fits_table["id"])
     return {
         "param_names": [param.name for param in posterior.dynamic_params],
         "initial_params": params,

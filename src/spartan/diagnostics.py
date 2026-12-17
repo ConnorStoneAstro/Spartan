@@ -90,19 +90,23 @@ def hubble_diagram(result, num_bins=10):
     alpha and beta. Bottom: mean residual from the calibration cosmology in
     ``num_bins`` redshift bins, with its standard error.
     """
-    cal, trial, M0 = result["calibration"], result["trial"], result["sim_config"]["M0"]
+    cal, trial, M0 = (
+        result["calibration"],
+        result["trial"],
+        result["sim_config"]["population"]["M0"],
+    )
     samples = np.asarray(result["samples"])
     mean = dict(zip(result["param_names"], samples.reshape(-1, samples.shape[2]).mean(0)))
 
     # ponytail: calibration cosmology read off the simulated supernovae, not recomputed
-    z_line, mu_line = cal.sort_values("z")[["z", "true_mu"]].to_numpy().T
+    z_line, mu_line = cal.sort_values("redshift")[["redshift", "true_mu"]].to_numpy().T
     trial_mu = (
         trial["fit_mB"] + mean["alpha"] * trial["fit_x1"] - mean["beta"] * trial["fit_c"] - M0
     )
     cal_resid = cal["true_M_abs"] - M0
     groups = [  # label, colour, redshift, residual from the calibration cosmology
-        ("calibration, not selected", "not_selected", cal["z"], cal_resid, ~cal["selected"]),
-        ("calibration, selected", "selected", cal["z"], cal_resid, cal["selected"]),
+        ("calibration, not selected", "not_selected", cal["redshift"], cal_resid, ~cal["selected"]),
+        ("calibration, selected", "selected", cal["redshift"], cal_resid, cal["selected"]),
         (
             "trial",
             "trial",
@@ -117,7 +121,7 @@ def hubble_diagram(result, num_bins=10):
     )
     top.plot(z_line, mu_line, color=COL["calibration"], label="calibration cosmology", zorder=3)
     bottom.axhline(0.0, color=COL["calibration"])
-    bins = np.linspace(cal["z"].min(), cal["z"].max(), num_bins + 1)
+    bins = np.linspace(cal["redshift"].min(), cal["redshift"].max(), num_bins + 1)
     for label, colour, z, resid, keep in groups:
         z, resid = z[keep].to_numpy(), resid[keep].to_numpy()
         top.scatter(

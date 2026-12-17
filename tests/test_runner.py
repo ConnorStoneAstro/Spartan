@@ -5,6 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 
@@ -19,8 +20,13 @@ def simulate(seed, num_sim, M_abs_scatter):
     """Truth table of simulated supernovae and the SALT-like fits of those brighter than 22.5 mag."""
     rng = np.random.default_rng(seed)
     cosmology = spartan.Cosmology(H0=73.0, Omega_m=0.3)
-    truth = pd.DataFrame({"id": np.arange(num_sim), "z": rng.uniform(0.05, 0.8, num_sim)})
-    truth["true_mu"] = np.asarray(jax.vmap(cosmology.distance_modulus)(jnp.asarray(truth["z"])))
+    # ids in shuffled order, so that a fit can only find its truth row through its id
+    truth = pd.DataFrame(
+        {"id": rng.permutation(num_sim), "redshift": rng.uniform(0.05, 0.8, num_sim)}
+    )
+    truth["true_mu"] = np.asarray(
+        jax.vmap(cosmology.distance_modulus)(jnp.asarray(truth["redshift"]))
+    )
     truth["true_M_abs"] = rng.normal(CONFIG["M0"], M_abs_scatter, num_sim)
     truth["true_x1"] = rng.normal(0.0, 1.0, num_sim)
     truth["true_c"] = rng.normal(0.0, 0.1, num_sim)
@@ -34,7 +40,8 @@ def simulate(seed, num_sim, M_abs_scatter):
     err_mB, err_x1, err_c = 0.05, 0.1, 0.02
     fits = pd.DataFrame(
         {
-            "redshift": truth["z"],
+            "id": truth["id"],
+            "redshift": truth["redshift"],
             "fit_mB": mB + rng.normal(0.0, err_mB, num_sim),
             "fit_x1": truth["true_x1"] + rng.normal(0.0, err_x1, num_sim),
             "fit_c": truth["true_c"] + rng.normal(0.0, err_c, num_sim),
@@ -45,7 +52,6 @@ def simulate(seed, num_sim, M_abs_scatter):
     fits["cov_x1_x1"] = err_x1**2
     fits["cov_c_c"] = err_c**2
     fits[["cov_x0_x1", "cov_x0_c", "cov_x1_c"]] = 0.0
-    fits.index = truth["id"].rename("idx")
     return truth, fits[fits["fit_mB"] < 22.5]
 
 
@@ -54,18 +60,19 @@ def result(tmp_path_factory):
     path = tmp_path_factory.mktemp("survey")
     cal_truth, cal_fits = simulate(0, 3000, CONFIG["M_abs_scatter"])
     _, trial_fits = simulate(1, 1000, 0.1)
-    cal_truth.to_parquet(path / "lightcurves.parquet")
-    cal_fits.to_parquet(path / "calibration_fits.parquet")
-    trial_fits.to_parquet(path / "trial_fits.parquet")
-    np.savez(path / "sim_config.npz", **CONFIG)
+    # the files of two spartan-lcl-simulations runs, which are written without an index
+    cal_truth.to_parquet(path / "simulated_lightcurves.parquet", index=False)
+    cal_fits.to_parquet(path / "selected_lc_fits.parquet", index=False)
+    trial_fits.to_parquet(path / "trial_selected_lc_fits.parquet", index=False)
+    (path / "run_plan.yaml").write_text(yaml.safe_dump({"config": {"population": CONFIG}}))
     result = spartan.run_spartan(
-        path / "lightcurves.parquet",
-        path / "calibration_fits.parquet",
-        path / "sim_config.npz",
-        path / "trial_fits.parquet",
+        path / "simulated_lightcurves.parquet",
+        path / "selected_lc_fits.parquet",
+        path / "run_plan.yaml",
+        path / "trial_selected_lc_fits.parquet",
         num_samples=NUM_SAMPLES,
     )
-    result["num_calibration_selected"] = len(cal_fits)
+    result["calibration_selected_ids"] = set(cal_fits["id"])
     return result
 
 
@@ -79,8 +86,18 @@ def test_run_spartan_outputs(result):
     assert np.all(np.isfinite(result["samples"]))
     assert np.all(np.isfinite(result["logps"]))
     assert np.all(np.isfinite(result["sys_cov"]))
-    assert 1 < result["ess_at_map"] <= result["num_calibration_selected"]
-    assert result["calibration"]["selected"].sum() == result["num_calibration_selected"]
+    assert 1 < result["ess_at_map"] <= len(result["calibration_selected_ids"])
+
+
+def test_calibration_matched_by_id(result):
+    cal, likelihood = result["calibration"], result["posterior"].likelihood
+    selected = cal[cal["selected"]]
+    assert set(selected["id"]) == result["calibration_selected_ids"]
+    # the truth handed to the likelihood is that of the selected supernovae
+    np.testing.assert_allclose(
+        np.sort(likelihood.fiducial_z), np.sort(selected["redshift"]), rtol=1e-6
+    )
+    assert result["sim_config"]["population"] == CONFIG
 
 
 @pytest.mark.parametrize("plot", ["corner_plot", "chains_plot", "hubble_diagram"])
