@@ -16,7 +16,8 @@ COL = {
 
 def corner_plot(result, show_sys_cov=True):
     """
-    Posterior of the sampled parameters, with the starting point of the chains marked.
+    Posterior of the sampled parameters. Blue lines mark the values the trial run was
+    simulated with, ``result["truth"]``, when the run was given the trial's config.
 
     With ``show_sys_cov``, and if the run estimated it, the calibration
     systematic ``result["sys_cov"]`` is drawn in the bottom left of each panel:
@@ -28,7 +29,7 @@ def corner_plot(result, show_sys_cov=True):
     fig = corner(
         samples.reshape(-1, D),
         labels=result["param_names"],
-        truths=np.asarray(result["initial_params"]),
+        truths=result.get("truth"),
     )
     if not show_sys_cov or result["sys_cov"] is None:
         return fig
@@ -62,18 +63,33 @@ def corner_plot(result, show_sys_cov=True):
     return fig
 
 
-def chains_plot(result):
-    """Trace of each sampled parameter and of the log posterior, one line per chain."""
+def chains_plot(result, show_burnin=False):
+    """
+    Trace of each sampled parameter and of the log posterior, one line per chain.
+
+    With ``show_burnin`` the burn-in steps are drawn first, at negative step
+    numbers, so that step 0 is the first kept sample.
+    """
     traces = np.concatenate(
         [np.asarray(result["samples"]), np.asarray(result["logps"])[..., None]], axis=2
     )
+    steps = np.arange(len(traces))
+    if show_burnin:
+        burnin = np.concatenate(
+            [np.asarray(result["burnin_samples"]), np.asarray(result["burnin_logps"])[..., None]],
+            axis=2,
+        )
+        traces = np.concatenate([burnin, traces])
+        steps = np.arange(-len(burnin), len(steps))
     labels = [*result["param_names"], "log posterior"]
     fig, axes = plt.subplots(
         len(labels), 1, figsize=(8, 1.5 * len(labels)), sharex=True, constrained_layout=True
     )
     for ax, trace, label in zip(axes, np.moveaxis(traces, 2, 0), labels):
-        ax.plot(trace, linewidth=0.5)
+        ax.plot(steps, trace, linewidth=0.5)
         ax.set_ylabel(label)
+        if show_burnin:
+            ax.axvline(0, color="grey", linestyle=":")
     axes[0].set_title(f"acceptance rate {np.mean(result['accepts']):.2f}")
     axes[-1].set_xlabel("step")
     fig.align_ylabels(axes)

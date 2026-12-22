@@ -54,9 +54,15 @@ The steps are:
    $\sigma_\mathrm{int}$ and a Gaussian population for the true $(x_1, c)$,
    which is marginalised analytically, so $P(D_i \mid \Omega)$ is a
    three-dimensional Gaussian.
-4. **Sampling.** The posterior is sampled with the Metropolis-adjusted Langevin 
-   algorithm (MALA), preconditioned by the Hessian at the starting point. 
-   Everything is written in JAX.
+4. **Sampling.** The posterior is sampled with Hamiltonian Monte Carlo
+   ([blackjax](https://github.com/blackjax-devs/blackjax)). The chains start at
+   the calibration simulation's parameters, and during a burn-in each chain
+   tunes its step size and a dense mass matrix (blackjax's window adaptation),
+   starting from the inverse Hessian of the log posterior there. In the first
+   half of the burn-in the likelihood is divided by `anneal` (10), which
+   widens the posterior so that the chains spread along the degeneracy
+   between the cosmological parameters before they settle. Everything is
+   written in JAX.
 5. **Calibration sample size.** The weights only work while enough calibration
    supernovae carry weight. Spartan reports their effective sample size at the
    best sample, and bootstraps the calibration supernovae to estimate how much
@@ -70,7 +76,7 @@ The steps are:
 |---|---|---|---|
 | `Omega_m` | matter density | 0.3 | 0.1 |
 | `w0` | dark energy equation of state today | -1 | 0.3 |
-| `wa` | evolution of the equation of state, $w(z) = w_0 + w_a z / (1 + z)$ | 0 | 0.1 |
+| `wa` | evolution of the equation of state, $w(z) = w_0 + w_a z / (1 + z)$ | 0 | 0.5 |
 | `alpha` | stretch coefficient of the Tripp relation | 0.17 | 1 |
 | `beta` | colour coefficient of the Tripp relation | 3.12 | 1 |
 
@@ -115,7 +121,8 @@ export CASKADE_BACKEND=jax
 Spartan reads the output of two
 [spartan-lcl-simulations](https://github.com/mcclearyj/spartan-lcl-simulations)
 runs: the calibration run, and the run holding the supernovae being analysed
-(the trial sample). It needs three files from the first and one from the second.
+(the trial sample). It needs three files from the first and one from the second,
+and takes the second's config as an option.
 
 | Argument | File in the run directory | What it holds | Columns or keys used |
 |---|---|---|---|
@@ -123,6 +130,7 @@ runs: the calibration run, and the run holding the supernovae being analysed
 | `calibration_fits` | `selected_lc_fits.parquet` | the calibration supernovae that passed selection | `id` |
 | `calibration_sim_config` | `run_plan.yaml` or `run_summary.yaml` | the config the calibration simulation was run with | `M0`, `M_abs_scatter`, `alpha`, `beta`, under `config` → `population` |
 | `trial_fits` | `selected_lc_fits.parquet` of the trial run | SALT fits of the selected supernovae to analyse | `redshift`, `fit_mB`, `fit_x0`, `fit_x1`, `fit_c`, `cov_x0_x0`, `cov_x0_x1`, `cov_x0_c`, `cov_x1_x1`, `cov_x1_c`, `cov_c_c` |
+| `trial_sim_config` (optional) | `run_plan.yaml` of the trial run | the config the trial simulation was run with; only read to report the true values of the sampled parameters | `Om0`, `w0`, `wa` under `config` → `cosmology` → `params`; `alpha`, `beta` under `config` → `population` |
 
 *Input files of `run_spartan`. Argument is the name of the function argument;
 File is the name the simulation gives the file inside a run's output directory;
@@ -152,14 +160,18 @@ result = spartan.run_spartan(
     CALIBRATION / "selected_lc_fits.parquet",
     CALIBRATION / "run_plan.yaml",
     TRIAL / "selected_lc_fits.parquet",
+    TRIAL / "run_plan.yaml",  # optional: the true values, for the corner plot
 )
+spartan.save_result(result, "result.npz")
 ```
 
-With 50,000 simulated calibration supernovae and about 3,000 trial
-supernovae the default 5,000 steps take about three minutes on a laptop CPU.
-Progress, the acceptance rate, the effective sample size and the bootstrap
-uncertainty are printed along the way. `num_samples` sets the number of steps
-per chain and `bootstrap_sys_error=False` skips the bootstrap.
+Progress, the acceptance rates, the effective sample size and the bootstrap
+uncertainty are printed along the way. `num_burnin` (default 500) and
+`num_samples` (default 5,000) set the number of burn-in steps and of kept
+samples per chain, `step_size` (the step size the tuning starts from) and
+`num_integration_steps` (default 8) set the HMC trajectory, `anneal=1` turns
+off the annealed first half of the burn-in, and `bootstrap_sys_error=False`
+skips the bootstrap.
 
 `run_spartan` returns a dictionary:
 
@@ -167,9 +179,12 @@ per chain and `bootstrap_sys_error=False` skips the bootstrap.
 |---|---|
 | `param_names` | names of the sampled parameters, in the order of the last axis of `samples` |
 | `initial_params` | starting point of the chains, shape `(D,)` |
+| `truth` | values the trial run was simulated with, shape `(D,)`, or `None` if its config was not given |
 | `samples` | posterior samples, shape `(num_samples, num_chains, D)` |
 | `logps` | log posterior of each sample, shape `(num_samples, num_chains)` |
 | `accepts` | whether each step was accepted, shape `(num_samples, num_chains)` |
+| `burnin_samples`, `burnin_logps`, `burnin_accepts` | the same three arrays for the burn-in steps, with `num_burnin` in place of `num_samples` |
+| `step_size`, `inverse_mass_matrix` | the settings each chain tuned in the burn-in and sampled with, shapes `(num_chains,)` and `(num_chains, D, D)` |
 | `ess_at_map` | effective number of calibration supernovae at the highest-posterior sample |
 | `sys_cov` | `(D, D)` covariance of the posterior mean over bootstraps of the calibration sample, or `None` if the bootstrap was skipped |
 | `posterior` | the caskade module that was sampled; `posterior.likelihood` and `posterior.prior` are its parts |
@@ -178,8 +193,13 @@ per chain and `bootstrap_sys_error=False` skips the bootstrap.
 | `sim_config` | the config of the calibration simulation as a nested dictionary, one entry per section (`sim_config["population"]["M0"]`) |
 
 *Contents of the dictionary returned by `run_spartan`. `D` is the number of
-sampled parameters (five) and `num_chains` is four. No burn-in is removed from
-`samples`.*
+sampled parameters (five) and `num_chains` is four by default. `samples` holds
+only the steps after the burn-in.*
+
+`spartan.save_result(result, "result.npz")` writes everything but `posterior`
+to one file, keeping of the two tables only the columns the plots below use.
+`spartan.load_result("result.npz")` reads it back, so the plots can be redrawn
+without fitting again.
 
 ## Diagnostic plots
 
@@ -197,10 +217,12 @@ plt.show()
 
 - `chains_plot`: the trace of every sampled parameter and of the log posterior,
   one line per chain, with the acceptance rate. Use it to check that the chains
-  agree with each other and to choose how many early steps to discard.
-- `corner_plot`: the posterior of the sampled parameters, with the starting
-  point of the chains marked. The calibration systematic `sys_cov` is drawn in
-  orange in the bottom left of each panel: a bar spanning ±1σ on the diagonal
+  agree with each other. `show_burnin=True` adds the burn-in steps, to check
+  that the burn-in was long enough.
+- `corner_plot`: the posterior of the sampled parameters, with blue lines at
+  the values the trial run was simulated with (`truth`). The calibration
+  systematic `sys_cov` is drawn in orange in the bottom left of each panel: a
+  bar spanning ±1σ on the diagonal
   and the 1σ ellipse of each pair of parameters off it. Pass
   `show_sys_cov=False` to leave it out.
 - `hubble_diagram`: the calibration supernovae that were and were not selected,

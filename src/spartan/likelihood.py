@@ -1,8 +1,34 @@
 import caskade as ck
 import jax.numpy as jnp
 import jax
+import numpy as np
 
 from spartan.cosmology import Cosmology
+from spartan.func.precision import exact_products, precise_logsumexp, precise_sum, split
+
+
+def selected_log_likelihood(terms, logw, offset=0.0):
+    """
+    Log likelihood of N selected supernovae, ``sum(terms) - N * log P(S|C)``, where
+    ``log P(S|C) = logsumexp(logw) - log(J)`` comes from J calibration log weights, minus
+    the constant ``offset``.
+
+    For 10^5 supernovae the total is of order 10^5 while differences of 0.01 between
+    parameter values matter, which is more than a 32-bit float holds. So every large piece
+    is kept exactly, as a (value, rounding error) pair, and the total is rounded once, after
+    ``offset`` is taken off: with an offset near the total, what is returned is small and a
+    32-bit float holds it to 1e-5 or better.
+    """
+    N, J = terms.shape[0], logw.shape[0]
+    q, r = precise_logsumexp(logw)
+    pieces = [
+        *precise_sum(terms),
+        *(-product for product in exact_products(N, q)),
+        -N * r,  # r is of order 1e-4, so this rounded product is good to 1e-5
+        *split(N * np.log(J), terms.dtype),
+        -jnp.asarray(offset, terms.dtype),
+    ]
+    return precise_sum(jnp.stack(pieces))[0]
 
 
 class SpartanLikelihood(ck.Module):
@@ -30,6 +56,9 @@ class SpartanLikelihood(ck.Module):
         self.salt_cov = salt_cov
         self.pop_mean = jnp.array([0.0, 0.0])  # fiducial mean of (x1, c)
         self.pop_cov = jnp.array([[1.0, 0.0], [0.0, 0.1**2]])  # fiducial covariance of (x1, c)
+        # Constant taken off the log likelihood. Set it near the log likelihood of the region
+        # being sampled, so that 32-bit floats resolve small differences between points.
+        self.offset = 0.0
 
         # Define parameters
         self.alpha = ck.Param("alpha", 0.17, shape=())
@@ -75,9 +104,8 @@ class SpartanLikelihood(ck.Module):
     @ck.forward
     def logP_S_C(self):
         """Return the log marginal probability of the selection given cosmology."""
-        logw = self.import_weights()
-        logP_S_C = jax.scipy.special.logsumexp(logw) - jnp.log(self.fiducial_z.shape[0])
-        return logP_S_C
+        q, r = precise_logsumexp(self.import_weights())
+        return q + r - jnp.log(self.fiducial_z.shape[0])
 
     @ck.forward
     def log_likelihood(self, alpha, beta, M0, Mstd):
@@ -88,11 +116,8 @@ class SpartanLikelihood(ck.Module):
         mean = A @ self.pop_mean + (mu_model + M0)[:, None] * e  # (N, 3)
         cov = self.salt_cov + A @ self.pop_cov @ A.T + Mstd**2 * jnp.outer(e, e)
         logpdf = jax.scipy.stats.multivariate_normal.logpdf
-        ll = jnp.sum(jax.vmap(logpdf)(self.salt_fit, mean, cov))
-
-        logP_S_C = self.spec_z.shape[0] * self.logP_S_C()
-
-        return ll - logP_S_C
+        terms = jax.vmap(logpdf)(self.salt_fit, mean, cov)
+        return selected_log_likelihood(terms, self.import_weights(), self.offset)
 
     @ck.forward
     def neg_log_likelihood(self):

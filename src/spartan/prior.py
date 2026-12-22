@@ -23,5 +23,5 @@ class Prior_specz_AB(ck.Module):
         logp = logp - 0.5 * ((Mstd - 0.1) / 0.01) ** 2
         logp = logp - 0.5 * ((self.cosmology.Omega_m.value - 0.3) / 0.1) ** 2
         logp = logp - 0.5 * ((self.cosmology.w0.value - (-1)) / 0.3) ** 2
-        logp = logp - 0.5 * ((self.cosmology.wa.value - 0.0) / 0.1) ** 2
+        logp = logp - 0.5 * ((self.cosmology.wa.value - 0.0) / 0.5) ** 2
         return logp

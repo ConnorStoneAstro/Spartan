@@ -12,7 +12,12 @@ from matplotlib.figure import Figure
 import spartan
 
 CONFIG = dict(M0=-19.3, alpha=0.17, beta=3.12, M_abs_scatter=0.5)
-NUM_SAMPLES, NUM_CHAINS = 20, 4
+TRIAL_CONFIG = {  # no wa: a cosmology class without it
+    "cosmology": {"class": "FlatwCDM", "params": {"H0": 73.0, "Om0": 0.3, "w0": -1.0}},
+    "population": {**CONFIG, "M_abs_scatter": 0.1},
+}
+TRUTH = [0.3, -1.0, 0.0, 0.17, 3.12]
+NUM_SAMPLES, NUM_BURNIN, NUM_CHAINS = 100, 60, 4
 PARAM_NAMES = ["Omega_m", "w0", "wa", "alpha", "beta"]
 
 
@@ -65,12 +70,15 @@ def result(tmp_path_factory):
     cal_fits.to_parquet(path / "selected_lc_fits.parquet", index=False)
     trial_fits.to_parquet(path / "trial_selected_lc_fits.parquet", index=False)
     (path / "run_plan.yaml").write_text(yaml.safe_dump({"config": {"population": CONFIG}}))
+    (path / "trial_run_plan.yaml").write_text(yaml.safe_dump({"config": TRIAL_CONFIG}))
     result = spartan.run_spartan(
         path / "simulated_lightcurves.parquet",
         path / "selected_lc_fits.parquet",
         path / "run_plan.yaml",
         path / "trial_selected_lc_fits.parquet",
+        path / "trial_run_plan.yaml",
         num_samples=NUM_SAMPLES,
+        num_burnin=NUM_BURNIN,
     )
     result["calibration_selected_ids"] = set(cal_fits["id"])
     return result
@@ -81,6 +89,11 @@ def test_run_spartan_outputs(result):
     assert result["param_names"] == PARAM_NAMES
     assert result["samples"].shape == (NUM_SAMPLES, NUM_CHAINS, D)
     assert result["logps"].shape == result["accepts"].shape == (NUM_SAMPLES, NUM_CHAINS)
+    assert result["burnin_samples"].shape == (NUM_BURNIN, NUM_CHAINS, D)
+    assert result["burnin_logps"].shape == (NUM_BURNIN, NUM_CHAINS)
+    assert result["burnin_accepts"].shape == (NUM_BURNIN, NUM_CHAINS)
+    assert result["step_size"].shape == (NUM_CHAINS,)
+    assert result["inverse_mass_matrix"].shape == (NUM_CHAINS, D, D)
     assert result["initial_params"].shape == (D,)
     assert result["sys_cov"].shape == (D, D)
     assert np.all(np.isfinite(result["samples"]))
@@ -100,9 +113,72 @@ def test_calibration_matched_by_id(result):
     assert result["sim_config"]["population"] == CONFIG
 
 
+def test_sampling_follows_burnin(result):
+    # the chains carry on from the last burn-in state: a rejected first step repeats it
+    first, last_burnin = result["samples"][0], result["burnin_samples"][-1]
+    stayed = np.all(np.asarray(first == last_burnin), axis=-1)
+    np.testing.assert_array_equal(stayed, ~np.asarray(result["accepts"][0]))
+    # loose: 30 steps per burn-in stage is too short to tune well (test_hmc checks the tuning)
+    assert result["burnin_accepts"].mean() > 0.5 and result["accepts"].mean() > 0.2
+
+
+def test_recovers_simulated_parameters(result):
+    flat = np.asarray(result["samples"]).reshape(-1, len(PARAM_NAMES))
+    # 3000 calibration supernovae: their sampling noise (sys_cov) is as large as the posterior's
+    total = np.sqrt(flat.var(0) + np.diag(np.asarray(result["sys_cov"])))
+    mean, std = dict(zip(PARAM_NAMES, flat.mean(0))), dict(zip(PARAM_NAMES, total))
+    for name in ("alpha", "beta"):
+        assert abs(mean[name] - CONFIG[name]) < 4 * std[name]
+
+
 @pytest.mark.parametrize("plot", ["corner_plot", "chains_plot", "hubble_diagram"])
 def test_diagnostic_plots(result, plot):
     assert isinstance(getattr(spartan.diagnostics, plot)(result), Figure)
+
+
+def test_corner_plot_marks_the_simulated_values(result):
+    np.testing.assert_array_equal(result["truth"], TRUTH)
+    blue = to_rgba("#4682b4")  # corner's colour for truths
+
+    def marked(result):
+        fig = spartan.diagnostics.corner_plot(result, show_sys_cov=False)
+        diagonal = np.array(fig.axes).reshape(len(TRUTH), len(TRUTH)).diagonal()
+        return [
+            x
+            for ax in diagonal
+            for line in ax.lines
+            if to_rgba(line.get_color()) == blue
+            for x in line.get_xdata()[:1]
+        ]
+
+    np.testing.assert_array_equal(marked(result), TRUTH)
+    assert marked({**result, "truth": None}) == []  # a run without the trial's config
+
+
+def test_saved_result_redraws_the_plots(result, tmp_path):
+    run = {k: v for k, v in result.items() if k != "calibration_selected_ids"}
+    spartan.save_result(run, tmp_path / "result.npz")
+    loaded = spartan.load_result(tmp_path / "result.npz")
+    assert set(loaded) == set(run) - {"posterior"}
+    assert loaded["param_names"] == PARAM_NAMES and loaded["sim_config"] == run["sim_config"]
+    for key in ("samples", "logps", "accepts", "burnin_samples", "sys_cov", "truth"):
+        np.testing.assert_array_equal(loaded[key], run[key])
+    for plot in ("corner_plot", "chains_plot", "hubble_diagram"):
+        fig, again = (getattr(spartan.diagnostics, plot)(r) for r in (run, loaded))
+        for ax, ax_again in zip(fig.axes, again.axes, strict=True):
+            assert ax.get_xlim() == ax_again.get_xlim() and ax.get_ylim() == ax_again.get_ylim()
+            assert len(ax.lines) == len(ax_again.lines)
+
+    # a run without the bootstrap or the trial's config loads with None for both
+    spartan.save_result({**run, "sys_cov": None, "truth": None}, tmp_path / "bare.npz")
+    bare = spartan.load_result(tmp_path / "bare.npz")
+    assert bare["sys_cov"] is None and bare["truth"] is None
+
+
+def test_chains_plot_with_burnin(result):
+    fig = spartan.diagnostics.chains_plot(result, show_burnin=True)
+    steps = fig.axes[0].lines[0].get_xdata()
+    assert steps[0] == -NUM_BURNIN and steps[-1] == NUM_SAMPLES - 1
 
 
 def test_corner_plot_sys_cov_markers(result):
