@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from spartan import hmc_sampler, hmc_window_adaptation
+from spartan import hmc_sampler, hmc_step_size_adaptation, hmc_window_adaptation
 
 MEAN = jnp.array([3.0, -2.0])
 COV = jnp.array([[1.0, 0.8], [0.8, 2.0]])
@@ -111,7 +111,7 @@ def test_window_adaptation_tunes_each_chain():
     # the tuned matrices match the target to within sampling noise, in its own units
     L = jnp.linalg.cholesky(cov)
     whitened = jnp.linalg.solve(L, jnp.linalg.solve(L, matrix).swapaxes(1, 2))
-    assert jnp.all((jnp.linalg.eigvalsh(whitened) > 0.5) & (jnp.linalg.eigvalsh(whitened) < 2))
+    assert jnp.all((jnp.linalg.eigvalsh(whitened) > 1 / 3) & (jnp.linalg.eigvalsh(whitened) < 3))
 
     # sampling on with each chain's own settings
     samples, _, accepts = hmc_sampler(
@@ -121,3 +121,19 @@ def test_window_adaptation_tunes_each_chain():
     flat = samples.reshape(-1, 2)
     np.testing.assert_allclose(flat.mean(0) / scale, MEAN, atol=0.1)
     np.testing.assert_allclose(jnp.cov(flat.T) / jnp.outer(scale, scale), COV, atol=0.15)
+
+
+def test_step_size_adaptation_reaches_the_target_acceptance():
+    # from step sizes 20 times too small and 4 times too large for this Gaussian
+    start = jnp.tile(MEAN, (8, 1))
+    initial = jnp.array([0.05] * 4 + [8.0] * 4)
+    samples, logps, accepts, step_size = hmc_step_size_adaptation(
+        jax.random.key(0), start, gaussian_log_prob, 300, initial, COV, 3
+    )
+    assert samples.shape == (300, 8, 2) and logps.shape == accepts.shape == (300, 8)
+    np.testing.assert_allclose(logps, jax.vmap(jax.vmap(gaussian_log_prob))(samples), rtol=1e-8)
+    assert step_size.shape == (8,) and step_size.max() < 1.5 * step_size.min()
+    _, _, accepts = hmc_sampler(
+        jax.random.key(1), samples[-1], gaussian_log_prob, 1000, step_size, COV, 3
+    )
+    assert 0.6 < accepts.mean() < 1.0

@@ -1,6 +1,7 @@
 import blackjax
 import jax
 import jax.numpy as jnp
+from blackjax.adaptation.step_size import dual_averaging_adaptation
 from blackjax.mcmc import hmc
 
 
@@ -54,6 +55,7 @@ def hmc_window_adaptation(
     step_size,  # initial step size
     inverse_mass_matrix,  # initial covariance, (D, D) or one per chain
     num_integration_steps,
+    target_acceptance_rate=0.9,
 ):
     """
     HMC burn-in that tunes the step size and a dense inverse mass matrix for each chain,
@@ -75,6 +77,7 @@ def hmc_window_adaptation(
             lambda z: log_prob(x0 + L @ z),
             is_mass_matrix_diagonal=False,
             initial_step_size=step_size,
+            target_acceptance_rate=target_acceptance_rate,
             num_integration_steps=num_integration_steps,
         )
         (_, tuned), info = warmup.run(key, jnp.zeros_like(x0), num_steps)
@@ -87,3 +90,51 @@ def hmc_window_adaptation(
     samples, logps, accepts, step_size, matrix = jax.vmap(one_chain)(keys, x0, step_size, L)
     chains_second = lambda a: jnp.swapaxes(a, 0, 1)
     return chains_second(samples), chains_second(logps), chains_second(accepts), step_size, matrix
+
+
+def hmc_step_size_adaptation(
+    key,
+    initial_state,  # (num_chains, D)
+    log_prob,
+    num_steps,
+    step_size,  # initial step size, scalar or one per chain
+    inverse_mass_matrix,  # kept as given, (D, D) or one per chain
+    num_integration_steps,
+    target_acceptance_rate=0.9,
+):
+    """
+    HMC burn-in that tunes only the step size of each chain (dual averaging, as in the last
+    window of Stan's adaptation), for a mass matrix that did not come with one.
+
+    Returns the chains as ``hmc_sampler`` does (samples, logps, accepts), then the tuned
+    step sizes (num_chains,).
+    """
+    x0 = jnp.asarray(initial_state)
+    step_size, inverse_mass_matrix = per_chain(x0, step_size, inverse_mass_matrix)
+    kernel = hmc.build_kernel()
+    init, update, final = dual_averaging_adaptation(target_acceptance_rate)
+
+    def one_chain(key, x0, step_size, inverse_mass_matrix):
+        def step(carry, key):
+            state, tuning = carry
+            state, info = kernel(
+                key,
+                state,
+                log_prob,
+                jnp.exp(tuning.log_step_size),
+                inverse_mass_matrix,
+                num_integration_steps,
+            )
+            tuning = update(tuning, info.acceptance_rate)
+            return (state, tuning), (state.position, state.logdensity, info.is_accepted)
+
+        carry = (hmc.init(x0, log_prob), init(step_size))
+        (_, tuning), out = jax.lax.scan(step, carry, jax.random.split(key, num_steps))
+        return *out, final(tuning)
+
+    keys = jax.random.split(key, x0.shape[0])
+    samples, logps, accepts, step_size = jax.vmap(one_chain)(
+        keys, x0, step_size, inverse_mass_matrix
+    )
+    chains_second = lambda a: jnp.swapaxes(a, 0, 1)
+    return chains_second(samples), chains_second(logps), chains_second(accepts), step_size

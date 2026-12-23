@@ -10,6 +10,7 @@ from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 
 import spartan
+from spartan.runner import fit_straightening
 
 CONFIG = dict(M0=-19.3, alpha=0.17, beta=3.12, M_abs_scatter=0.5)
 TRIAL_CONFIG = {  # no wa: a cosmology class without it
@@ -63,7 +64,8 @@ def simulate(seed, num_sim, M_abs_scatter):
 @pytest.fixture(scope="module")
 def result(tmp_path_factory):
     path = tmp_path_factory.mktemp("survey")
-    cal_truth, cal_fits = simulate(0, 3000, CONFIG["M_abs_scatter"])
+    # 3000 would leave beta 0.065 of calibration noise, above the posterior width
+    cal_truth, cal_fits = simulate(0, 30000, CONFIG["M_abs_scatter"])
     _, trial_fits = simulate(1, 1000, 0.1)
     # the files of two spartan-lcl-simulations runs, which are written without an index
     cal_truth.to_parquet(path / "simulated_lightcurves.parquet", index=False)
@@ -124,11 +126,40 @@ def test_sampling_follows_burnin(result):
 
 def test_recovers_simulated_parameters(result):
     flat = np.asarray(result["samples"]).reshape(-1, len(PARAM_NAMES))
-    # 3000 calibration supernovae: their sampling noise (sys_cov) is as large as the posterior's
     total = np.sqrt(flat.var(0) + np.diag(np.asarray(result["sys_cov"])))
     mean, std = dict(zip(PARAM_NAMES, flat.mean(0))), dict(zip(PARAM_NAMES, total))
     for name in ("alpha", "beta"):
         assert abs(mean[name] - CONFIG[name]) < 4 * std[name]
+
+
+def test_straightening_removes_a_curved_degeneracy():
+    rng = np.random.default_rng(0)
+    c = rng.normal(size=2000)
+    b = c**2 + 0.1 * rng.normal(size=2000)  # b follows a parabola in c
+    a = b * c - b + 0.01 * rng.normal(size=2000)  # a follows a cubic surface in (b, c)
+    x = jnp.asarray(np.stack([a, b, c, rng.normal(size=2000)], axis=1))
+    straighten, unstraighten = fit_straightening(x, 3)
+    u = jax.vmap(straighten)(x)
+    np.testing.assert_allclose(jax.vmap(unstraighten)(u), x, atol=1e-10)
+    np.testing.assert_allclose(jnp.linalg.det(jax.jacfwd(straighten)(x[0])), 1.0, rtol=1e-10)
+    np.testing.assert_allclose(u.std(0), [0.01, 0.1, c.std(), x[:, 3].std()], rtol=0.1)
+
+
+def test_sys_cov_matches_resampled_calibrations(result):
+    # the jackknife against linear response: posterior covariance times the scatter of
+    # grad log P(S) over resampled calibrations, which holds for this near-Gaussian posterior
+    likelihood = result["posterior"].likelihood
+    flat = np.asarray(result["samples"], np.float64).reshape(-1, len(PARAM_NAMES))
+    x = jnp.asarray(flat.mean(0), result["samples"].dtype)
+    logw = np.asarray(likelihood.import_weights(x), np.float64)
+    w = np.exp(logw - logw.max())
+    s = np.asarray(jax.jacfwd(likelihood.import_weights)(x), np.float64)
+    counts = np.random.default_rng(0).multinomial(len(w), np.full(len(w), 1 / len(w)), 1000)
+    grads = (counts * w) @ s / (counts @ w)[:, None]
+    Sigma, N = np.cov(flat.T), likelihood.spec_z.shape[0]
+    expected = N**2 * Sigma @ np.cov(grads.T) @ Sigma
+    sigma = np.sqrt(np.diag(result["sys_cov"]))
+    np.testing.assert_allclose(sigma, np.sqrt(np.diag(expected)), rtol=0.3)
 
 
 @pytest.mark.parametrize("plot", ["corner_plot", "chains_plot", "hubble_diagram"])
@@ -153,6 +184,11 @@ def test_corner_plot_marks_the_simulated_values(result):
 
     np.testing.assert_array_equal(marked(result), TRUTH)
     assert marked({**result, "truth": None}) == []  # a run without the trial's config
+    # a true value that the samples do not reach still falls inside its axis
+    far = np.asarray(TRUTH) + 10.0
+    fig = spartan.diagnostics.corner_plot({**result, "truth": far}, show_sys_cov=False)
+    diagonal = np.array(fig.axes).reshape(len(TRUTH), len(TRUTH)).diagonal()
+    assert all(ax.get_xlim()[0] < x < ax.get_xlim()[1] for ax, x in zip(diagonal, far))
 
 
 def test_saved_result_redraws_the_plots(result, tmp_path):
@@ -169,7 +205,7 @@ def test_saved_result_redraws_the_plots(result, tmp_path):
             assert ax.get_xlim() == ax_again.get_xlim() and ax.get_ylim() == ax_again.get_ylim()
             assert len(ax.lines) == len(ax_again.lines)
 
-    # a run without the bootstrap or the trial's config loads with None for both
+    # a run without the calibration uncertainty or the trial's config loads with None for both
     spartan.save_result({**run, "sys_cov": None, "truth": None}, tmp_path / "bare.npz")
     bare = spartan.load_result(tmp_path / "bare.npz")
     assert bare["sys_cov"] is None and bare["truth"] is None
@@ -192,13 +228,13 @@ def test_corner_plot_sys_cov_markers(result):
     lines = markers()
     assert len(lines) == D * (D + 1) // 2  # one bar per parameter, one ellipse per pair
     assert markers(show_sys_cov=False) == []
-    assert markers(override={"sys_cov": None}) == []  # a run without the bootstrap
+    assert markers(override={"sys_cov": None}) == []  # a run without it
 
     # the bar in the first column spans +/- 1 sigma, as wide as the ellipse below it
     sigma = np.sqrt(result["sys_cov"][0, 0])
     bar, ellipse = lines[0].get_xdata(), lines[1].get_xdata()
     np.testing.assert_allclose(bar[1] - bar[0], 2 * sigma, rtol=1e-5)
-    np.testing.assert_allclose([ellipse.min(), ellipse.max()], bar, rtol=1e-3)
+    np.testing.assert_allclose([ellipse.min(), ellipse.max()], bar, atol=1e-3 * sigma)
 
     # markers must not move the axis limits that corner chose
     plain = spartan.diagnostics.corner_plot(result, show_sys_cov=False)

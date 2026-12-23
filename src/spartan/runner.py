@@ -1,3 +1,4 @@
+import itertools
 import json
 from pathlib import Path
 import caskade as ck
@@ -8,14 +9,58 @@ import pandas as pd
 import pyarrow.parquet as pq
 import yaml
 
-from spartan import SpartanLikelihood, Prior_specz_AB, hmc_sampler, hmc_window_adaptation, Cosmology
-from spartan.func.precision import precise_logsumexp
+from spartan import (
+    SpartanLikelihood,
+    Prior_specz_AB,
+    hmc_sampler,
+    hmc_step_size_adaptation,
+    hmc_window_adaptation,
+    Cosmology,
+)
 
 # Columns of the two supernova tables that the diagnostic plots use
 PLOT_COLUMNS = {
     "calibration": ["redshift", "true_mu", "true_M_abs", "selected"],
     "trial": ["redshift", "fit_mB", "fit_x1", "fit_c"],
 }
+
+
+def fit_straightening(samples, num, degree=4):
+    """
+    A change of variables that straightens a curved degeneracy between the first ``num``
+    parameters: each of them but the last has a polynomial of the later ones subtracted,
+    fit by least squares to ``samples`` (S, D), so what is left of it no longer follows them.
+
+    Returns ``straighten`` and ``unstraighten``, each (D,) -> (D,) and the inverse of the
+    other. A density needs no Jacobian factor under them: each parameter is only shifted by
+    a function of later ones, so volumes are unchanged.
+    """
+    samples = np.asarray(samples, np.float64)
+    center, scale = samples.mean(0), samples.std(0)
+    fits = []  # for each parameter, the powers (terms, later parameters) and coefficients
+    for i in range(num - 1):
+        exponents = itertools.product(range(degree + 1), repeat=num - 1 - i)
+        powers = [e for e in exponents if sum(e) <= degree]
+        z = (samples[:, i + 1 : num] - center[i + 1 : num]) / scale[i + 1 : num]
+        design = np.prod(z[:, None, :] ** np.array(powers), axis=2)
+        fits.append((np.array(powers), np.linalg.lstsq(design, samples[:, i])[0]))
+
+    def curve(i, x):
+        powers, coefficients = fits[i]
+        z = (x[i + 1 : num] - jnp.asarray(center[i + 1 : num], x.dtype)) / jnp.asarray(
+            scale[i + 1 : num], x.dtype
+        )
+        return jnp.prod(z**powers, axis=1) @ jnp.asarray(coefficients, x.dtype)
+
+    def straighten(x):
+        return x.at[: num - 1].add(-jnp.stack([curve(i, x) for i in range(num - 1)]))
+
+    def unstraighten(u):
+        for i in reversed(range(num - 1)):  # the later parameters first, each curve needs them
+            u = u.at[i].add(curve(i, u))
+        return u
+
+    return straighten, unstraighten
 
 
 def save_result(result, path):
@@ -62,8 +107,7 @@ def run_spartan(
     step_size: float = 0.5,
     num_integration_steps: int = 8,
     anneal: float = 10.0,
-    thinning: int = 50,
-    bootstrap_sys_error: bool = True,
+    sys_error: bool = True,
 ):
     """
     Fit cosmology and standardisation parameters to the trial supernovae, using
@@ -96,7 +140,9 @@ def run_spartan(
         Number of HMC steps per chain run before sampling and returned
         separately, during which each chain tunes its step size and mass matrix
         (window adaptation), starting from the curvature of the posterior at the
-        starting point.
+        starting point. The chains then share one mass matrix, the inverse of
+        the mean curvature of the posterior over burn-in samples, and the last
+        fifth of the cold burn-in tunes the step sizes for it.
     num_chains : int
         Number of HMC chains to run in parallel.
     step_size : float
@@ -108,12 +154,14 @@ def run_spartan(
         The first half of the burn-in samples the posterior with the likelihood
         divided by ``anneal``, which widens it by ``sqrt(anneal)`` where the data
         dominate, so the chains spread along degeneracies before they settle.
-        1 skips this.
-    thinning : int
-        Only every ``thinning``-th sample is used in the bootstrap.
-    bootstrap_sys_error : bool
-        Whether to bootstrap the calibration sample to estimate the uncertainty
-        from its finite size.
+        Halfway through it the curved degeneracy between Omega_m, w0 and wa is
+        fit with polynomials to these chains, and from there on the run samples
+        variables in which it is straight (``fit_straightening``); the fit is
+        made again at the end of the hot half, from chains that by then have
+        reached the ends of the degeneracy. 1 skips all of this.
+    sys_error : bool
+        Whether to estimate how much the posterior mean moves because the
+        calibration sample is finite (``sys_cov``).
 
     Returns
     -------
@@ -129,11 +177,14 @@ def run_spartan(
         ``burnin_samples``, ``burnin_logps``, ``burnin_accepts``: the same
         for the num_burnin steps before them.
         ``step_size``, ``inverse_mass_matrix``: (num_chains,) and
-        (num_chains, D, D), the tuned settings each chain sampled with.
+        (num_chains, D, D), the tuned settings each chain sampled with (the
+        mass matrix is the same for every chain, and is that of the straightened
+        variables).
         ``ess_at_map``: effective number of calibration supernovae at the
         highest posterior sample.
-        ``sys_cov``: (D, D) covariance of the posterior mean under bootstrap of
-        the calibration sample, or None if ``bootstrap_sys_error`` is False.
+        ``sys_cov``: (D, D) covariance of the posterior mean over draws of the
+        calibration sample, from a jackknife over 64 chunks of it (good to
+        some tens of percent), or None if ``sys_error`` is False.
         ``posterior``: the caskade module that was sampled.
         ``calibration``: the calibration table, with a boolean ``selected`` column.
         ``trial``: the trial fits table.
@@ -247,21 +298,30 @@ def run_spartan(
     logp_offset = set_offset(params)
     print("log posterior: ", logp_offset)
 
-    def curvature_covariance(x):
-        """Covariance of the Gaussian with the curvature the log posterior has at x."""
-        w, V = jnp.linalg.eigh(-jax.hessian(posterior.log_posterior)(x))
-        # The floor caps every direction at 30 widths of the stiffest parameter, far short of
-        # the Omega_m-w0-wa degeneracy, whose curvature is near zero and changes sign along
-        # it: only a starting point for the burn-in, which learns the mass matrix from samples.
+    def curvature_covariance(log_prob, xs, scale):
+        """
+        Covariance of the Gaussian with the mean curvature log_prob has over the points
+        xs, worked out in coordinates z with x = point + scale @ z: 32-bit floats
+        cannot invert the curvature in parameter units, where alpha is 1e3 times narrower
+        than wa.
+        """
+
+        def hessian(x):
+            return jax.hessian(lambda z: log_prob(x + scale @ z))(jnp.zeros_like(x))
+
+        # one point at a time to bound memory
+        w, V = jnp.linalg.eigh(-jax.lax.map(hessian, xs, batch_size=1).mean(0))
+        # At one point the curvature along the Omega_m-w0-wa degeneracy is near zero and
+        # changes sign; the floor caps that direction at 30 widths of the stiffest one.
         w = jnp.maximum(jnp.abs(w), 1e-3 * w.max())  # flip negatives, floor tiny ones
-        cov = (V / w) @ V.T  # inverse of the repaired -H
+        cov = scale @ (V / w) @ V.T @ scale.T  # inverse of the repaired -H
         return 0.5 * (cov + cov.T)  # clean up asymmetry from round-off
 
-    def burn_in(key, chains, num, inverse_mass_matrix):
+    def burn_in(key, log_prob, chains, num, inverse_mass_matrix):
         out = hmc_window_adaptation(
             key,
             chains,
-            posterior.log_posterior,
+            log_prob,
             num,
             step_size,
             inverse_mass_matrix,
@@ -270,30 +330,75 @@ def run_spartan(
         print(f"acceptance rate {out[2].mean():.3f}, tuned step sizes {out[3]}")
         return out
 
-    key_hot, key_burnin, key, key_bootstrap = jax.random.split(jax.random.key(0), 4)
+    key_hot, key_explore, key_burnin, key, key_tune = jax.random.split(jax.random.key(0), 5)
     D = params.shape[0]
     chains = jnp.repeat(params[None, :], num_chains, axis=0)
     num_hot = num_burnin // 2 if anneal > 1 else 0
 
     # Burn in, tuning step size and mass matrix from the curvature at the starting point
     burnin = []
+    straighten = unstraighten = lambda x: x
+    start = curvature_covariance(posterior.log_posterior, params[None], jnp.eye(D))
     if num_hot:
         print(f"Burning in with the likelihood divided by {anneal}...")
         posterior.temperature = anneal
-        hot = burn_in(key_hot, chains, num_hot, curvature_covariance(params))
+        spread = burn_in(key_hot, posterior.log_posterior, chains, num_hot // 2, start)
+        # The posterior is a thin curved ridge in Omega_m, w0 and wa, which no mass matrix
+        # fits. The hot chains have started to spread along it, so the second half of them
+        # shows its shape, and from here on variables in which it is straight are sampled.
+        # ponytail: takes the cosmological parameters to be the first three, as caskade lists them
+        settled = spread[0][num_hot // 4 :].reshape(-1, D)
+        straighten, unstraighten = fit_straightening(settled, 3)
+        # In those variables the hot chains reach the ends of the ridge, where the first fit
+        # was extrapolating, so the fit is made again from them.
+        explore = burn_in(
+            key_explore,
+            lambda u: posterior.log_posterior(unstraighten(u)),
+            jax.vmap(straighten)(spread[0][-1]),
+            num_hot - num_hot // 2,
+            jnp.cov(jax.vmap(straighten)(settled).T),
+        )
         posterior.temperature = 1.0
+        explored = jax.vmap(jax.vmap(unstraighten))(explore[0])
+        straighten, unstraighten = fit_straightening(explored.reshape(-1, D), 3)
         # full log posterior of the hot chains, for the record; in batches to bound memory
-        full = jax.lax.map(posterior.log_posterior, hot[0].reshape(-1, D), batch_size=16)
-        burnin.append((hot[0], full.reshape(num_hot, num_chains), hot[2]))
+        hot = jnp.concatenate([spread[0], explored])
+        full = jax.lax.map(posterior.log_posterior, hot.reshape(-1, D), batch_size=16)
+        accepts = jnp.concatenate([spread[2], explore[2]])
+        burnin.append((hot, full.reshape(num_hot, num_chains), accepts))
         # continue from where the hot chains got to; the widths the data set shrink back
-        chains, inverse_mass_matrix = hot[0][-1], hot[4] / anneal
-    else:
-        inverse_mass_matrix = curvature_covariance(params)
+        chains = jax.vmap(straighten)(explored[-1])
+        start = jnp.cov(jax.vmap(straighten)(explored.reshape(-1, D)).T) / anneal
+    log_prob = lambda u: posterior.log_posterior(unstraighten(u))
+    to_parameters = jax.vmap(jax.vmap(unstraighten))
     print("Burning in...")
-    cold = burn_in(key_burnin, chains, num_burnin - num_hot, inverse_mass_matrix)
-    burnin.append(cold[:3])
+    num_tune = (num_burnin - num_hot) // 5
+    cold = burn_in(key_burnin, log_prob, chains, num_burnin - num_hot - num_tune, start)
+    burnin.append((to_parameters(cold[0]), *cold[1:3]))
+    # What is left of the curvature still turns the narrow direction a little along the
+    # ridge, and a covariance of samples is as wide as the whole ridge in directions where
+    # it is locally thin, which makes leapfrog steps unstable there. The mean curvature
+    # weights each direction by how stiff it gets, so one mass matrix for all chains comes
+    # from it, at 8 points per chain of the second half of this burn-in.
+    picks = cold[0][np.linspace(len(cold[0]) // 2, len(cold[0]) - 1, 8).astype(int)]
+    inverse_mass_matrix = curvature_covariance(
+        log_prob, picks.reshape(-1, D), jnp.linalg.cholesky(cold[4].mean(0))
+    )
+    # The last fifth of the burn-in tunes the step sizes that go with it.
+    tune = hmc_step_size_adaptation(
+        key_tune,
+        cold[0][-1],
+        log_prob,
+        num_tune,
+        step_size,
+        inverse_mass_matrix,
+        num_integration_steps,
+    )
+    print(f"mean-curvature mass matrix: acceptance rate {tune[2].mean():.3f}, step sizes {tune[3]}")
+    inverse_mass_matrix = jnp.broadcast_to(inverse_mass_matrix, cold[4].shape)
+    burnin.append((to_parameters(tune[0]), *tune[1:3]))
     burnin_samples, burnin_logps, burnin_accepts = (jnp.concatenate(a) for a in zip(*burnin))
-    step_sizes, inverse_mass_matrix = cold[3], cold[4]
+    step_sizes = tune[3]
     burnin_logps = np.asarray(burnin_logps, np.float64) + logp_offset  # full values, 64-bit
 
     # Draw samples, continuing the chains with their tuned settings
@@ -301,13 +406,14 @@ def run_spartan(
     logp_offset = set_offset(burnin_samples.reshape(-1, D)[np.argmax(burnin_logps)])
     samples, logps, accepts = hmc_sampler(
         key,
-        burnin_samples[-1],
-        posterior.log_posterior,
+        tune[0][-1],
+        log_prob,
         num_samples,
         step_sizes,
         inverse_mass_matrix,
         num_integration_steps,
     )
+    samples = to_parameters(samples)
     logps = np.asarray(logps, np.float64) + logp_offset
     likelihood.offset = 0.0
 
@@ -320,31 +426,31 @@ def run_spartan(
     ess_at_map = likelihood.ESS(samples.reshape(-1, samples.shape[2])[np.argmax(logps)])
     print("ESS at MAP: ", ess_at_map)
 
-    # Bootstrap systematic error estimate
+    # Calibration systematic: how far the posterior mean would move with another draw of the
+    # calibration supernovae, by a jackknife. The calibration is split into 64 chunks; leaving
+    # one out changes log P(S) a little at every posterior sample, the samples are reweighted
+    # for that change and their mean taken. The 64 means scatter 63 times less than means
+    # from one chunk each would, which the jackknife factor (K - 1) / K * sum undoes; leaving
+    # out keeps the reweighting gentle, where one chunk alone moves the posterior too far.
     sys_cov = None
-    if bootstrap_sys_error:
-        thinned_samples = samples[::thinning, :, :].reshape(
-            -1, samples.shape[2]
-        )  # thin by a factor of 50 for bootstrap
-        # in batches: all thinned samples at once need tens of GB for 10^5 supernovae
-        logw = jax.lax.map(likelihood.import_weights, thinned_samples, batch_size=16)
-
-        K = likelihood.spec_z.shape[0]  # number of thinned samples
-        J = logw.shape[1]  # number of fiducial samples
-
-        # logsumexp in two parts, since its small changes are multiplied by K below
-        q_all, r_all = jax.vmap(precise_logsumexp)(logw)
-
-        def boot_mean(key):
-            idx = jax.random.choice(key, J, (J,))
-            q, r = jax.vmap(precise_logsumexp)(logw[:, idx])
-            dlogP = (q - q_all) + (r - r_all)
-            p = jax.nn.softmax(-K * dlogP)  # reweight posterior samples
-            return p @ thinned_samples
-
-        means = jax.lax.map(boot_mean, jax.random.split(key_bootstrap, 128), batch_size=4)
-        sys_cov = jnp.cov(means.T)
-        print("systematic uncertainty:", jnp.sqrt(jnp.diag(sys_cov)))
+    if sys_error:
+        K = 64
+        flat = np.asarray(samples, np.float64).reshape(-1, D)
+        theta = flat[:: max(1, len(flat) // 1000)]  # thinned, the chains are correlated
+        logw = jax.jit(likelihood.import_weights)
+        share = []  # (len(theta), K) fraction of the weight total that each chunk holds
+        for x in theta:
+            w = np.asarray(logw(jnp.asarray(x, samples.dtype)), np.float64)
+            # ponytail: every K-th supernova is a chunk, the last few (fewer than K) unused
+            w = np.exp(w - w.max())[: len(w) // K * K].reshape(-1, K).sum(0)
+            share.append(w / w.sum())
+        N = likelihood.spec_z.shape[0]
+        change = -N * np.log1p(-np.array(share))  # to the log posterior, without each chunk
+        reweight = np.exp(change - change.max(0))
+        means = (reweight / reweight.sum(0)).T @ theta  # (K, D)
+        deviation = means - means.mean(0)
+        sys_cov = (K - 1) / K * deviation.T @ deviation
+        print("systematic uncertainty:", np.sqrt(np.diag(sys_cov)))
 
     param_names = [param.name for param in posterior.dynamic_params]
     truth = None

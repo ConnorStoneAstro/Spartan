@@ -17,7 +17,8 @@ COL = {
 def corner_plot(result, show_sys_cov=True):
     """
     Posterior of the sampled parameters. Blue lines mark the values the trial run was
-    simulated with, ``result["truth"]``, when the run was given the trial's config.
+    simulated with, ``result["truth"]``, when the run was given the trial's config; an
+    axis is widened to hold its true value when the samples do not reach it.
 
     With ``show_sys_cov``, and if the run estimated it, the calibration
     systematic ``result["sys_cov"]`` is drawn in the bottom left of each panel:
@@ -26,11 +27,12 @@ def corner_plot(result, show_sys_cov=True):
     """
     samples = np.asarray(result["samples"])
     D = samples.shape[2]
-    fig = corner(
-        samples.reshape(-1, D),
-        labels=result["param_names"],
-        truths=result.get("truth"),
-    )
+    flat, truth = samples.reshape(-1, D), result.get("truth")
+    low, high = flat.min(0), flat.max(0)
+    if truth is not None:  # widen each axis to hold its true value, with a margin beyond it
+        margin = 0.05 * (high - low)
+        low, high = np.minimum(low, truth - margin), np.maximum(high, truth + margin)
+    fig = corner(flat, labels=result["param_names"], truths=truth, range=list(zip(low, high)))
     if not show_sys_cov or result["sys_cov"] is None:
         return fig
 

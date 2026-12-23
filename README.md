@@ -61,12 +61,28 @@ The steps are:
    starting from the inverse Hessian of the log posterior there. In the first
    half of the burn-in the likelihood is divided by `anneal` (10), which
    widens the posterior so that the chains spread along the degeneracy
-   between the cosmological parameters before they settle. Everything is
+   between the cosmological parameters. That degeneracy is a thin, curved
+   ridge in $\Omega_m$, $w_0$ and $w_a$, which no mass matrix fits, so quartic
+   polynomials are fit to the spread-out chains, $\Omega_m$ against
+   $(w_0, w_a)$ and $w_0$ against $w_a$, and the run goes on sampling the
+   residuals from them, in which the ridge is straight (a shift of each
+   parameter by a function of the others, so the density needs no Jacobian
+   factor). The fit is first made halfway through the hot half and made
+   again at its end, once the chains have reached the ends of the ridge. At
+   the end of the burn-in the chains share one mass matrix, the
+   inverse of the Hessian averaged over burn-in samples, and the step sizes
+   are tuned again for it (to accept 90% of the steps). Everything is
    written in JAX.
 5. **Calibration sample size.** The weights only work while enough calibration
    supernovae carry weight. Spartan reports their effective sample size at the
-   best sample, and bootstraps the calibration supernovae to estimate how much
-   the posterior mean moves because the calibration simulation is finite.
+   best sample, and estimates how much the posterior mean moves because the
+   calibration simulation is finite, with a jackknife: the calibration
+   supernovae are split into 64 chunks, each chunk is left out in turn, the
+   posterior samples are reweighted for the selection probability without it,
+   and the scatter of the 64 posterior means is scaled up to that of a whole
+   new calibration sample. Leaving one chunk out changes the posterior only
+   slightly, which keeps the reweighting reliable. The estimate is good to
+   some tens of percent.
 
 ### What is sampled and what is fixed
 
@@ -165,13 +181,13 @@ result = spartan.run_spartan(
 spartan.save_result(result, "result.npz")
 ```
 
-Progress, the acceptance rates, the effective sample size and the bootstrap
+Progress, the acceptance rates, the effective sample size and the calibration
 uncertainty are printed along the way. `num_burnin` (default 500) and
 `num_samples` (default 5,000) set the number of burn-in steps and of kept
 samples per chain, `step_size` (the step size the tuning starts from) and
 `num_integration_steps` (default 8) set the HMC trajectory, `anneal=1` turns
-off the annealed first half of the burn-in, and `bootstrap_sys_error=False`
-skips the bootstrap.
+off the annealed first half of the burn-in, and `sys_error=False`
+skips the calibration uncertainty.
 
 `run_spartan` returns a dictionary:
 
@@ -184,9 +200,9 @@ skips the bootstrap.
 | `logps` | log posterior of each sample, shape `(num_samples, num_chains)` |
 | `accepts` | whether each step was accepted, shape `(num_samples, num_chains)` |
 | `burnin_samples`, `burnin_logps`, `burnin_accepts` | the same three arrays for the burn-in steps, with `num_burnin` in place of `num_samples` |
-| `step_size`, `inverse_mass_matrix` | the settings each chain tuned in the burn-in and sampled with, shapes `(num_chains,)` and `(num_chains, D, D)` |
+| `step_size`, `inverse_mass_matrix` | the settings each chain sampled with, shapes `(num_chains,)` and `(num_chains, D, D)`; the mass matrix is the same for all |
 | `ess_at_map` | effective number of calibration supernovae at the highest-posterior sample |
-| `sys_cov` | `(D, D)` covariance of the posterior mean over bootstraps of the calibration sample, or `None` if the bootstrap was skipped |
+| `sys_cov` | `(D, D)` covariance of the posterior mean over draws of the calibration sample, from a jackknife over 64 chunks of it, or `None` if it was skipped |
 | `posterior` | the caskade module that was sampled; `posterior.likelihood` and `posterior.prior` are its parts |
 | `calibration` | the calibration table as a pandas DataFrame, with a boolean `selected` column added |
 | `trial` | the trial fits table as a pandas DataFrame |

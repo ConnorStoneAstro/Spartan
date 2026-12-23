@@ -27,12 +27,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--calibration", type=Path, default=SIMS / "dr1_lcdm_full")
 parser.add_argument("--trial", type=Path, default=SIMS / "dr1_w0wa2")
 parser.add_argument("--out", type=Path, required=True, help="output directory")
-parser.add_argument("--num-samples", type=int, default=5000, help="samples kept per chain")
-parser.add_argument("--num-burnin", type=int, default=500, help="burn-in steps per chain")
+parser.add_argument("--num-samples", type=int, default=8000, help="samples kept per chain")
+parser.add_argument("--num-burnin", type=int, default=2000, help="burn-in steps per chain")
 parser.add_argument(
     "--anneal", type=float, default=10.0, help="likelihood divisor, 1st burn-in half"
 )
-parser.add_argument("--no-bootstrap", action="store_true", help="skip the calibration bootstrap")
+parser.add_argument("--leapfrog-steps", type=int, default=8, help="leapfrog steps per sample")
+parser.add_argument("--no-sys-error", action="store_true", help="skip the calibration uncertainty")
 parser.add_argument("--no-plots", action="store_true")
 parser.add_argument("--replot", action="store_true", help="redraw from result.npz in --out")
 parser.add_argument("--x64", action="store_true", help="64-bit floats (JAX defaults to 32-bit)")
@@ -70,7 +71,8 @@ else:
         num_samples=args.num_samples,
         num_burnin=args.num_burnin,
         anneal=args.anneal,
-        bootstrap_sys_error=not args.no_bootstrap,
+        num_integration_steps=args.leapfrog_steps,
+        sys_error=not args.no_sys_error,
     )
     print(f"run_spartan took {time.time() - start:.0f} s | memory (GB): {memory_gb()}")
     spartan.save_result(result, args.out / "result.npz")
